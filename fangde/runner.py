@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .holdings_timer import HoldingsTimer, PositionProjection
 from .config import Settings, execution_backend
 from .diagnostics import command_context, command_source_context, error_detail
 from .lock import EmulatorLock
@@ -197,19 +198,49 @@ class TradingRunner:
         import threading
         from .account_delta import AccountDeltaPublisher
         self._account_deltas = AccountDeltaPublisher(clock=lambda: time.monotonic())
-        self._holdings_refresh = threading.Event()
-        self._holdings_refresh_until = 0.0
+        self._blocked_wait = threading.Event()
+        self.holdings = None
+        self.holdings_timer = None
+        self._first_checkpoint = True
 
-    def request_holdings_refresh(self):
-        # Broker assets may settle after the fill endpoint; retry reads for ten
-        # seconds, publishing only actual changes, then reconcile periodically.
-        self._holdings_refresh_until = time.monotonic() + 10
-        self._holdings_refresh.set()
+    def _observe_positions(self, snapshots):
+        if self.holdings is not None:
+            try:
+                self.holdings.observe(snapshots)
+            except Exception as error:
+                LOG.error("Position delta delivery deferred error_type=%s", type(error).__name__)
 
-    def _publish_account_update(self, producer, topic, snapshot):
+    def _publish_account_update(self, producer, topic, snapshot, full=False):
         return self._account_deltas.publish(snapshot, lambda event:
             self._publish_snapshot(producer, topic, event, key=snapshot['account_id'],
-                timeout=float(self.settings.get('kafka.deliveryTimeoutSeconds', 10)))) or (-1, -1)
+                timeout=float(self.settings.get('kafka.deliveryTimeoutSeconds', 10))),
+            force=full, automatic_checkpoint=False) or (-1, -1)
+
+    def _holdings_tick(self, producer):
+        from .api import AuthenticationRequired
+        token = self.holdings.begin()
+        try:
+            result = self._operation("holdings", {})
+            if self.backend == "api" and self.order_monitor is None:
+                try:
+                    self._publish_orders(producer, result.get("orders", []))
+                except Exception as error:
+                    LOG.error("Order status refresh failed error_type=%s", type(error).__name__)
+            self.holdings.checkpoint(token, holdings_snapshot(result, self.settings, self._trading_enabled()))
+            if self.backend == "api" and self.running:
+                (self.settings.work_dir / "api/authentication.json").unlink(missing_ok=True)
+            LOG.info("Published timer holdings checkpoint.")
+        except AuthenticationRequired as error:
+            self._authentication_required(error)
+            return
+        except Exception as error:
+            LOG.error("Holdings publication failed error_type=%s", type(error).__name__)
+            if self.backend == "api" and self.order_monitor is None:
+                try:
+                    self._publish_orders(producer, [])
+                except Exception as delivery_error:
+                    LOG.error("Order status retry deferred error_type=%s", type(delivery_error).__name__)
+            raise
 
     def _signal(self, signum, frame) -> None:
         LOG.info("Signal %s received; stopping after the current operation.", signum)
@@ -292,6 +323,7 @@ class TradingRunner:
         return int(delivery["partition"]), int(delivery["offset"])
 
     def _publish_orders(self, producer, snapshots):
+        self._observe_positions(snapshots)
         from .order_status import OrderStatusPublisher
         if self.order_publisher is None:
             self.order_publisher = OrderStatusPublisher(self.settings)
@@ -300,6 +332,7 @@ class TradingRunner:
             raise ValueError("kafka.orderStatusTopic must not be empty.")
 
         def deliver(snapshot):
+            self._observe_positions([snapshot])
             key = json.dumps([snapshot["account_id"], snapshot["order_id"]], separators=(",", ":"))
             if len(json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode()) > 65536:
                 raise ValueError("Order snapshot exceeds KTrader's 64 KiB limit.")
@@ -428,11 +461,10 @@ class TradingRunner:
         if not self._recovery_blocked:
             consumer.subscribe([command_topic])
         trading_enabled = self._trading_enabled()
-        next_holdings = time.monotonic()
-        holdings_trigger = "startup"
-        holdings_command_id = None
-        holdings_order_started = None
-        LOG.info("Runner started for account_id=%s topic=%s backend=%s holdings_interval_s=%g publish_on_change=false.",
+        self.holdings = PositionProjection(lambda state, full:
+            self._publish_account_update(producer, details_topic, state, full))
+        self.holdings_timer = HoldingsTimer(lambda: self._holdings_tick(producer), interval)
+        LOG.info("Runner started for account_id=%s topic=%s backend=%s holdings_interval_s=%g.",
                  account_id, command_topic, self.backend, interval)
         try:
             if self.api_executor is not None:
@@ -446,86 +478,12 @@ class TradingRunner:
                 self.order_monitor = OrderMonitor(self, order_producer)
                 self.api_executor.on_order_observed = self.order_monitor.wake
                 self.order_monitor.start()
+            self.holdings_timer.start(wait_initial=True)
             while self.running and not self.stop_path.exists():
-                now = time.monotonic()
-                if self._holdings_refresh.is_set():
-                    self._holdings_refresh.clear()
-                    next_holdings = min(next_holdings, now)
-                    holdings_trigger = 'order_change'
-                if now >= next_holdings:
-                    poll_started = now
-                    holdings_started = time.perf_counter()
-                    holdings_stage = "query"
-                    holdings_token = command_context.set(holdings_command_id)
-                    LOG.debug("Position update started trigger=%s command_id=%s.",
-                             holdings_trigger, holdings_command_id)
-                    try:
-                        if self.backend == "api" and holdings_trigger == "post_order":
-                            holdings_stage = "post_order_delay"
-                            delay = float(self.settings.get("api.postOrderPublishDelaySeconds", 0))
-                            # Wait before querying so the published snapshot is fresh.
-                            # This stays after the command commit and before the next poll.
-                            if delay:
-                                LOG.info("Waiting %g seconds before post-order holdings query command_id=%s.",
-                                         delay, holdings_command_id)
-                                time.sleep(delay)
-                            holdings_stage = "query"
-                        holdings = self._operation("holdings", {})
-                        if self.backend == "api" and self.running:
-                            (self.settings.work_dir / "api/authentication.json").unlink(missing_ok=True)
-                        LOG.info(
-                            "Holdings query completed in %.3f seconds.",
-                            time.perf_counter() - holdings_started,
-                        )
-                        if self.backend == "api" and self.order_monitor is None:
-                            try:
-                                self._publish_orders(producer, holdings.get("orders", []))
-                            except Exception as error:
-                                # Reporting failure must not replay a financial command
-                                # or prevent the independent account-details delivery.
-                                LOG.error("Order status refresh failed error_type=%s; retrying next refresh.",
-                                          type(error).__name__)
-                        holdings_stage = "snapshot"
-                        snapshot = holdings_snapshot(holdings, self.settings, trading_enabled)
-                        holdings_stage = "publish"
-                        publish_started = time.perf_counter()
-                        partition, offset = self._publish_account_update(producer, details_topic, snapshot)
-                        LOG.info(
-                            "Published holdings with %d positions to partition=%d offset=%d. "
-                            "outcome=success trigger=%s command_id=%s elapsed_s=%.3f delivery_s=%.3f "
-                            "order_to_update_s=%s next_interval_s=%g",
-                            len(snapshot["positions"]), partition, offset,
-                            holdings_trigger, holdings_command_id, time.perf_counter() - holdings_started,
-                            time.perf_counter() - publish_started,
-                            round(time.perf_counter() - holdings_order_started, 3)
-                            if holdings_order_started is not None else None, interval,
-                        )
-                    except Exception as error:
-                        if isinstance(error, AuthenticationRequired):
-                            self._authentication_required(error)
-                        LOG.error(
-                            "Holdings publication failed after %.3f seconds. "
-                            "outcome=failure stage=%s trigger=%s command_id=%s error_type=%s error=%r next_interval_s=%g",
-                            time.perf_counter() - holdings_started, holdings_stage,
-                            holdings_trigger, holdings_command_id, type(error).__name__,
-                            error_detail(error, self.settings), interval,
-                        )
-                    finally:
-                        command_context.reset(holdings_token)
-                    # Target start-to-start cadence without overlapping requests
-                    # or accumulating catch-up polls when the broker is slow.
-                    next_holdings = max(poll_started + interval, time.monotonic())
-                    if time.monotonic() < self._holdings_refresh_until:
-                        next_holdings = min(next_holdings, time.monotonic() + 1)
-                    holdings_trigger = "periodic"
-                    holdings_command_id = None
-                    holdings_order_started = None
-                if not self.running:
-                    break
                 if self._recovery_blocked:
-                    self._holdings_refresh.wait(min(.5, max(0, next_holdings - time.monotonic())))
+                    self._blocked_wait.wait(min(0.5, poll_seconds))
                     continue
-                message = consumer.poll(min(poll_seconds, max(0, next_holdings - time.monotonic())))
+                message = consumer.poll(poll_seconds)
                 if message is None:
                     continue
                 if message.error():
@@ -595,36 +553,11 @@ class TradingRunner:
                         command_stage = "execute"
                         LOG.info("Executing %s command_id=%s.", plan.name, command_id)
                         with latency.span("command_execution", plan.kind, command):
-                            result = self._operation(plan.kind, plan.arguments)
-                        if self.order_monitor:
-                            self.order_monitor.wake()
-                        if (
-                            (plan.kind in {"market", "limit"}
-                             and result.get("ok") and result.get("submitted"))
-                            or (self.backend == "api" and plan.kind == "cancel"
-                                and not result.get("dryRun"))
-                        ):
-                            # Publish fresh holdings after committing this order,
-                            # before polling for another command. Publication failures
-                            # stay outside command handling to avoid order replay.
-                            next_holdings = time.monotonic()
-                            holdings_trigger = "post_order"
-                            holdings_command_id = command_id
-                            holdings_order_started = command_started
+                            self._operation(plan.kind, plan.arguments)
                     command_stage = "commit"
                     consumer.commit(message=message, asynchronous=False)
                     committed = True
                 except Exception as error:
-                    if getattr(error, "submitted", False) or (
-                        self.backend == "api" and command_stage == "execute" and plan is not None and plan.kind == "cancel"
-                    ):
-                        # An accepted order can still fail later (for example while
-                        # confirming cancellation). Cancel-all can also fail after
-                        # some orders changed, so its positions still need an update.
-                        next_holdings = time.monotonic()
-                        holdings_trigger = "post_order"
-                        holdings_command_id = command_id
-                        holdings_order_started = command_started
                     log_command = True
                     command_outcome = "failure"
                     command_reason = type(error).__name__
@@ -659,6 +592,7 @@ class TradingRunner:
                     if source_token is not None:
                         command_source_context.reset(source_token)
         finally:
+            self.holdings_timer.close()
             if self.order_monitor is not None:
                 self.order_monitor.close()
                 self.order_monitor = None

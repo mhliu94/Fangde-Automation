@@ -32,10 +32,8 @@ class OrderMonitor:
 
     def _observed(self):
         self.changed.set()
-        self.runner.request_holdings_refresh()
 
     def wake(self):
-        self.runner.request_holdings_refresh()
         self.changed.set()
         self.poll_now.set()
 
@@ -48,6 +46,7 @@ class OrderMonitor:
             started = time.monotonic()
             try:
                 result = self.api.poll_order_status()
+                self.runner._observe_positions(result.get("orders", []))
                 LOG.log(logging.INFO if started >= next_report else logging.DEBUG,
                         "Order poll completed observed=%d errors=%d elapsed_s=%.3f cadence_s=%s target_s=%g.",
                         result["observed"], result["errors"], time.monotonic() - started,

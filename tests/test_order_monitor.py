@@ -67,7 +67,8 @@ class OrderMonitorTests(unittest.TestCase):
         self.broker.orders['malformed'] = raw_order(order_no='malformed', create_time='', local_create_time='')
         self.broker.orders[row['order_no']].update(order_status='7', order_status_desc='部分成交', exec_qty='1')
         result = self.api.poll_order_status()
-        self.assertEqual(result, {'observed': 1, 'errors': 1})
+        self.assertEqual((result['observed'], result['errors']), (1, 1))
+        self.assertEqual(len(result['orders']), 1)
         self.assertEqual(self.publisher._read(row['order_no'])['queued'][-1]['filled_quantity'], 1)
 
     def test_durable_rejection_requires_absent_dispatch_marker(self):

@@ -1,3 +1,4 @@
+from tests.manual_holdings_clock import ManualTimer
 import json
 import sys
 import tempfile
@@ -194,7 +195,8 @@ class RunnerLoopTests(unittest.TestCase):
             def poll(timeout):
                 nonlocal now
                 waits.append(timeout)
-                now += timeout
+                now = max(now, runner.holdings_timer.due)
+                runner.holdings_timer.advance()
                 if len(starts) == 3:
                     runner.running = False
                 return None
@@ -203,7 +205,7 @@ class RunnerLoopTests(unittest.TestCase):
             consumer.poll.side_effect = poll
             kafka = SimpleNamespace(Consumer=Mock(return_value=consumer), Producer=Mock(return_value=producer),
                                     KafkaException=RuntimeError)
-            with patch.dict(sys.modules, {"confluent_kafka": kafka}), patch("fangde.runner.signal.signal"), \
+            with patch("fangde.runner.HoldingsTimer", ManualTimer), patch.dict(sys.modules, {"confluent_kafka": kafka}), patch("fangde.runner.signal.signal"), \
                  patch("fangde.runner.time.monotonic", side_effect=lambda: now), \
                  patch.object(runner, "_operation", side_effect=operation), \
                  patch.object(runner, "_publish_orders") as orders, \
@@ -211,7 +213,7 @@ class RunnerLoopTests(unittest.TestCase):
                 runner.run()
             self.assertEqual(starts, [0, 30, 60])
             for wait in waits:
-                self.assertAlmostEqual(wait, 29.8)
+                self.assertEqual(wait, 30)
             self.assertEqual(orders.call_count, 3)
             self.assertEqual([call.args[1] for call in orders.call_args_list],
                              [[{"observation": n}] for n in (1, 2, 3)])
@@ -284,6 +286,7 @@ class RunnerLoopTests(unittest.TestCase):
                     return None
                 when, value = item
                 now = max(now, when)
+                runner.holdings_timer.advance()
                 return value
 
             def operation(kind, arguments):
@@ -324,6 +327,7 @@ class RunnerLoopTests(unittest.TestCase):
                 KafkaException=RuntimeError,
             )
             with (
+                patch("fangde.runner.HoldingsTimer", ManualTimer),
                 patch.dict(sys.modules, {"confluent_kafka": kafka}),
                 patch("fangde.runner.signal.signal"),
                 patch("fangde.runner.time.monotonic", side_effect=lambda: now),
@@ -407,26 +411,18 @@ class RunnerLoopTests(unittest.TestCase):
                 self.assertEqual(len(snapshots), 1)
                 self.assertEqual(events.count("holdings"), 1)
 
-    def test_api_post_action_refresh_includes_cancel_and_acknowledged_failures(self):
-        from fangde.api_trading import OrderUncertain
-        for kind, operation, result in (
-            ("MARKET_ORDER", "market", None),
-            ("LIMIT_ORDER", "limit", None),
-            ("LIMIT_ORDER_FOK", "limit", OrderUncertain("Cancel unconfirmed", submitted=True)),
-            ("CANCEL_OPEN_ORDERS", "cancel", {"dryRun": False, "canceledCount": 1}),
-            ("CANCEL_OPEN_ORDERS", "cancel", OrderUncertain("Some orders remain open")),
-        ):
-            with self.subTest(kind=kind, result=result):
-                events, _, _ = self.run_command({"type": kind}, backend="api", result=result)
-                self.assertEqual(events, ["recover", "holdings", "publish", "poll", operation,
-                    "commit", "holdings", "publish", "poll"])
+    def test_post_action_and_cancel_do_not_trigger_asset_reads(self):
+        for command in ("MARKET_ORDER","LIMIT_ORDER","CANCEL_OPEN_ORDERS"):
+            events, _, _=self.run_command({"type":command})
+            self.assertEqual(events.count("holdings"),1)
+            self.assertEqual(events.count("commit"),1)
 
     def test_periodic_interval_is_measured_from_query_start(self):
-        events, snapshots, _ = self.run_command({"type": "MARKET_ORDER"}, backend="api",
-            query_seconds=4, delivery_seconds=2, holdings_interval=30, later_polls=(39, 40))
-        self.assertEqual(events, ["recover", "holdings", "publish", "poll", "market", "commit",
-            "holdings", "publish", "poll", "poll", "holdings", "publish", "poll"])
-        self.assertEqual(len(snapshots), 3)
+        events,snapshots,_=self.run_command({"type":"MARKET_ORDER"},holdings_interval=30,query_seconds=2,delivery_seconds=1,
+            later_polls=(29,30,59,60))
+        self.assertEqual(events.count("holdings"),3)
+        self.assertEqual(events.count("commit"),1)
+        self.assertEqual(len(snapshots),3)
 
 
 
@@ -453,16 +449,12 @@ class RunnerLoopTests(unittest.TestCase):
             self.assertEqual(commands[0]["reason"], reason)
             self.assertTrue(commands[0]["committed"])
 
-    def test_publication_failure_does_not_change_successful_command_outcome(self):
-        with self.assertLogs("fangde", level="INFO") as logs:
-            self.run_command({"type": "MARKET_ORDER"}, delivery_error="Delivery rejected")
-        commands = self.command_results(logs)
-        self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[0]["outcome"], "success")
-        failures = [record.getMessage() for record in logs.records
-                    if "Holdings publication failed" in record.getMessage()]
-        self.assertEqual(len(failures), 1)
-        self.assertIn("stage=publish trigger=post_order command_id=test-order", failures[0])
+    def test_periodic_publication_failure_preserves_successful_command(self):
+        with self.assertLogs("fangde",level="INFO") as logs:
+            events,_,_=self.run_command({"type":"MARKET_ORDER"},delivery_error="delivery unavailable",holdings_interval=30,later_polls=(30,))
+        self.assertEqual(self.command_results(logs)[0]["outcome"],"success")
+        self.assertEqual(events.count("commit"),1)
+        self.assertTrue(any("Holdings publication failed" in s for s in logs.output))
 
 
 

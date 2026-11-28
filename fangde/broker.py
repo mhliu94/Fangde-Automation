@@ -105,7 +105,7 @@ class ApiTrading(WorkflowBase):
                 latest = (saved.get("queued") or [saved["pending"] or saved["published"]])[-1]
                 if latest is None:
                     tracked.setdefault(record["order_id"], record["command_id"])
-        seen, errors = set(), 0
+        seen, errors, observations = set(), 0, []
         try:
             data = self._read("orders")
             if not isinstance(data, dict) or not isinstance(data.get("list"), list):
@@ -120,6 +120,7 @@ class ApiTrading(WorkflowBase):
             identifier = order_id(row)
             snapshot = order_snapshot(row, self.settings, observed_at=datetime.now(timezone.utc),
                                       command_id=commands.get(identifier) or tracked.get(identifier))
+            observations.append(snapshot)
             changed = publisher.stage([snapshot])
             if changed and self.on_order_observed:
                 self.on_order_observed()
@@ -142,7 +143,7 @@ class ApiTrading(WorkflowBase):
                 errors += 1
                 LOG.error("Tracked order query failed order_id=%s error_type=%s; remains unresolved.",
                           identifier, type(error).__name__)
-        return {"observed": len(seen), "errors": errors}
+        return {"observed": len(seen), "errors": errors, "orders": observations}
 
     def reconcile_order(self, command_id, identifier):
         """Operator-supplied exact match after inspecting the broker's orders.

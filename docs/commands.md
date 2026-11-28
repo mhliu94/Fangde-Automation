@@ -112,8 +112,8 @@ Normal broker reads use independent, validated session snapshots, so a slow
 holdings response does not hold the order poller. Session access is queued fairly;
 renewal and financial writes retain the exclusive lock. Reads rejected after a
 concurrent renewal reuse the latest credentials before attempting another renewal.
-Completed order/cancel handling wakes order polling and triggers an immediate
-holdings refresh, with no default post-order delay.
+Completed order/cancel handling wakes order polling. Fills update position quantities
+immediately. An independent timer reconciles positions and cash every 30 seconds.
 
 Submission/cancellation confirmation persists each known order change immediately
 and wakes a separate Kafka delivery worker with zero producer linger. Kafka delays
