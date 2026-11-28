@@ -7,13 +7,19 @@ import json
 import logging
 import time
 import traceback
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import wraps
 
 LOG = logging.getLogger("fangde")
 command_context: ContextVar[str | None] = ContextVar("command_id", default=None)
 command_source_context: ContextVar[dict | None] = ContextVar("command_source", default=None)
 _workflow: ContextVar[Workflow | None] = ContextVar("workflow", default=None)
+
+def read_context():
+    """Carry command correlation into a parallel read without sharing mutable workflow diagnostics."""
+    context = copy_context()
+    context.run(_workflow.set, None)
+    return context
 
 
 def error_detail(error: Exception | str, settings) -> str:

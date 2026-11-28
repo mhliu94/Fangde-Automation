@@ -41,12 +41,22 @@ def unlock():return {'status':0,'data':{'tradeToken':'new-trade','random_code':'
 def ok(data=None):return {'status':0,'data':{} if data is None else data}
 
 class Sequence:
-    def __init__(self,*items):self.items=list(items);self.calls=[]
+    def __init__(self,*items):self.items=list(items);self.calls=[];self.lock=threading.Lock()
     def open(self,request,**kwargs):
-        self.calls.append(request)
-        if not self.items:raise AssertionError('Unexpected extra request')
-        path,result=self.items.pop(0)
-        if urlsplit(request.full_url).path!=path:raise AssertionError('Unexpected endpoint')
+        with self.lock:
+            self.calls.append(request)
+            if not self.items:raise AssertionError('Unexpected extra request')
+            actual=urlsplit(request.full_url).path
+            index=0
+            # These fresh preflight reads can arrive in either order. Writes
+            # and session renewal still have to match the exact expected sequence.
+            pairs=({"/app/setting/global","/quotes/stock/detail"},
+                   {"/trade/index/portfolio","/trade/index/todayOrder"})
+            if (len(self.items)>=2 and actual==self.items[1][0]
+                    and {self.items[0][0],actual} in pairs):
+                index=1
+            if self.items[index][0]!=actual:raise AssertionError('Unexpected endpoint')
+            path,result=self.items.pop(index)
         if isinstance(result,Exception):raise result
         return io.BytesIO(json.dumps(result).encode())
 

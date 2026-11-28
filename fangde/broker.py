@@ -1,10 +1,11 @@
 """Fangde broker adapter for the shared CLI, Kafka, journal and command center."""
 from datetime import date, datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import logging
 from zoneinfo import ZoneInfo
 from .api import ApiError, AuthenticationRequired, TransportError, exact_positive
-from .diagnostics import logged_workflow, workflow_attempt, workflow_step
+from .diagnostics import logged_workflow, read_context, workflow_attempt, workflow_step
 from .workflows import (WorkflowBase, OrderUncertain, OrderFailed, OrderJournal, decimal,
                         order_id, ACTIVE, TERMINAL)
 from .orders import OrderAutomation
@@ -82,6 +83,14 @@ def market_session(now=None):
     raise ValueError("US market is closed or overnight; market command was not queued.")
 
 class ApiTrading(WorkflowBase):
+    def _read_pair(self, first, second):
+        # Only independent reads use this path. Both finish under the outer
+        # order operation lock before any journal dispatch marker or write.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fangde-preflight") as reads:
+            pending = reads.submit(read_context().run, second)
+            left = first()
+            return left, pending.result()
+
     def poll_order_status(self):
         """Independent read-only polling, including exact IDs missing from today.
 
@@ -256,13 +265,12 @@ class ApiTrading(WorkflowBase):
 
     def _guard_sell(self,counter,quantity):
         symbol=counter.split("/")[-1]
-        data=self._read("positions")
+        data, orders = self._read_pair(lambda: self._read("positions"), self._orders)
         rows=[row for row in data.get("products",[]) if row.get("exchange")=="US" and row.get("symbol")==symbol]
         if len(rows)!=1: raise ValueError("No unambiguous US long holding exists for this sell.")
         owned,available=decimal(rows[0].get("qty")),decimal(rows[0].get("avail_sell_qty"))
         pending=Decimal(0)
         dormant=Decimal(0)
-        orders = self._orders()
         for order in orders:
             if order["counter_id"]!=counter or order["action"]!="2": continue
             if order["status"] not in ACTIVE|TERMINAL: raise ValueError("Unknown sell status prevents an availability check.")
@@ -292,14 +300,17 @@ class ApiTrading(WorkflowBase):
         self._guard_submission()
         quantity=exact_positive(quantity,"quantity")
         if decimal(quantity)!=decimal(quantity).to_integral_value(): raise ValueError("Whole shares are required.")
-        broker_settings=self._read("settings").get("FDHongKong",{})
+        global_rules, security = self._read_pair(
+            lambda: self._read("settings"),
+            lambda: self._read("security", {"symbol": symbol, "exchange": "US"}),
+        )
+        broker_settings=global_rules.get("FDHongKong",{})
         types=[r for r in broker_settings.get("order_type",[]) if r.get("exchange")=="US"]
         durations=[r for r in broker_settings.get("duration_type",[]) if r.get("exchange")=="US"]
         if len(types)!=1 or len(durations)!=1: raise ValueError("Missing US trading settings.")
         supported={r["code"] for r in types[0].get("types",[])}
         if "DayOrder" not in {r["code"] for r in durations[0].get("types",[])}:
             raise ValueError("DAY orders unavailable.")
-        security=self._read("security",{"symbol":symbol,"exchange":"US"})
         if security.get("symbol")!=symbol or security.get("exchange")!="US" or str(security.get("is_delisted","0"))=="1":
             raise ValueError("Security identity is unavailable or delisted.")
         counter="ST/US/"+symbol
