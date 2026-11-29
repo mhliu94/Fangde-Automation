@@ -157,8 +157,7 @@ class ApiTrading(WorkflowBase):
     def reconcile_order(self, command_id, identifier):
         """Operator-supplied exact match after inspecting the broker's orders.
 
-        Only reads the broker and updates local state. Runner recovery resumes
-        confirmation (including an unfinished emulated FOK cancellation).
+        A verified working IOC resumes its original remainder cancellation.
         """
         with self._lock():
             record = self.journal.read(command_id)
@@ -170,6 +169,8 @@ class ApiTrading(WorkflowBase):
             row = self._reconcile(candidate, command_id)
             candidate['phase'] = 'accepted'
             self.journal.save(command_id, candidate)
+            if candidate['intent'].get('kill') and row['status'] not in TERMINAL:
+                row = self._cancel_one(identifier, candidate, command_id, verified_row=row)
             return {'ok':True,'orderId':identifier,'status':row['status'],'resubmitted':False}
 
     def _orders(self):

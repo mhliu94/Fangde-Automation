@@ -19,7 +19,7 @@
     "maxOrderPages": 100,
     "orderActionDelaySeconds": 0,
     "postOrderPublishDelaySeconds": 0,
-    "fokWaitSeconds": 2,
+    "fokWaitSeconds": 1,
     "positionCost": "average",
     "orderTimezone": "America/New_York",
     "extendedHoursMarketOrders": true,

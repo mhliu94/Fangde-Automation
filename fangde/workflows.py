@@ -57,9 +57,11 @@ def order_id(order: dict) -> str:
 
 class OrderJournal:
     """Durable per-command intent, acknowledgment and outcome, under a shared lock."""
-    def __init__(self, directory: Path, account: str):
+    def __init__(self, directory: Path, account: str, ioc_wait_seconds=1):
         self.directory = directory
         self.account = account
+        self.ioc_wait_seconds = ioc_wait_seconds
+        self._ioc_clock = None
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
@@ -74,12 +76,35 @@ class OrderJournal:
             record = json.loads(path.read_text())
             if not isinstance(record, dict) or record.get("account") != self.account or record.get("command_id") != key:
                 raise ValueError
+            # Existing journals already timestamp the write that stored the ID.
+            # An unnumbered acceptance is never evidence of a known ticket.
+            if record.get("order_id") and record.get("intent", {}).get("kill") and "ioc_cancel_due_at" not in record:
+                self._stamp_ioc(record, record.get("updated_at") or path.stat().st_mtime)
             return record
         except (ValueError, OSError):
             raise OrderUncertain("Order journal is unreadable; inspect it before trading.") from None
 
+    def _stamp_ioc(self, record, known_at):
+        record["ticket_known_at"] = known_at
+        record["ioc_cancel_due_at"] = known_at + self.ioc_wait_seconds
+
+    def ioc_remaining(self, record):
+        due = record.get("ioc_cancel_due_at")
+        if due is None:
+            return 0
+        key = (record["command_id"], record["order_id"], due)
+        if self._ioc_clock is None or self._ioc_clock[0] != key:
+            interval = due - record["ticket_known_at"]
+            remaining = min(interval, max(0, due - time.time()))
+            self._ioc_clock = key, time.monotonic() + remaining
+        return max(0, self._ioc_clock[1] - time.monotonic())
+
     def save(self, key: str, record: dict):
-        record["updated_at"] = time.time()
+        now = time.time()
+        if record.get("order_id") and record.get("intent", {}).get("kill") and "ioc_cancel_due_at" not in record:
+            self._stamp_ioc(record, now)
+            self.ioc_remaining(record)
+        record["updated_at"] = now
         save_session(self.path(key), record)
 
     def records(self):
@@ -103,7 +128,8 @@ class WorkflowBase:
         self.sleeper = sleeper
         self.directory = settings.work_dir / "api"
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.journal = OrderJournal(self.directory / "orders", str(settings.require("fangde.accountId")))
+        self.journal = OrderJournal(self.directory / "orders", str(settings.require("fangde.accountId")),
+                                    float(settings.get("api.fokWaitSeconds", 1)))
         self.on_order_observed = None
 
     def _observe_order(self, row, command_id=None):
@@ -202,12 +228,25 @@ class WorkflowBase:
         if candidate:
             record.update(order_id=identifier, phase="accepted", correlation="confirmed_submit_window")
             self.journal.save(key, record)
+        elif record["intent"].get("kill") and "ioc_cancel_due_at" not in record:
+            # An operator-supplied ID has just passed independent ticket
+            # verification. Persist that instant before staging the observation.
+            record["phase"] = "accepted"
+            self.journal.save(key, record)
         self._observe_order(row, key)
         return row
 
-    def _cancel_one(self, identifier, record, key):
+    def _wait_ioc_deadline(self, record):
+        remaining = self.journal.ioc_remaining(record)
+        if remaining > 0:
+            self.sleeper(remaining)
+
+    def _cancel_one(self, identifier, record, key, *, verified_row=None):
         workflow_step("confirm_cancel", orderId=identifier)
-        row = self._detail(identifier)
+        row = verified_row if verified_row is not None else self._detail(identifier)
+        if verified_row is not None and row["status"] not in TERMINAL and not row.get("cancelable"):
+            self._wait_ioc_deadline(record)
+            row = self._detail(identifier)
         self._observe_order(row, key if record.get("intent") else None)
         if row["status"] in TERMINAL:
             return row
@@ -218,6 +257,7 @@ class WorkflowBase:
                 raise OrderUncertain("Broker has not marked this order cancelable; no cancellation sent.")
             body = {"order_id": identifier, "order_id_str": identifier}
             def sent():
+                self._wait_ioc_deadline(record)
                 record["cancel_sent_at"] = time.time()
                 self.journal.save(key, record)
             try:
@@ -314,8 +354,7 @@ class WorkflowBase:
                 row = self._reconcile(record, key)
                 if kill and row["status"] not in TERMINAL:
                     workflow_step("fok_cancel")
-                    self.sleeper(float(self.settings.get("api.fokWaitSeconds", 2)))
-                    row = self._cancel_one(record["order_id"], record, key)
+                    row = self._cancel_one(record["order_id"], record, key, verified_row=row)
                 if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
                     record.update(phase="rejected", broker_status=row["status"])
                     self.journal.save(key, record)

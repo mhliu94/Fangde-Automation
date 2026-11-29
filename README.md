@@ -140,7 +140,7 @@ command-center emulator settings. The backend is API-only; Linux needs the priva
 account export but no phone, emulator, Android SDK, interception proxy, or GigaMoney
 signing profile. Configure passwords locally on Windows as described in deployment.
 
-KTrader and Nextgen use `LIMIT_ORDER_IOC` with `time_in_force: IOC` for a limit followed by cancellation of its remaining shares. Partial fills count. The listener also accepts the previous `LIMIT_ORDER_FOK` spelling for retained commands.
+KTrader and Nextgen use `LIMIT_ORDER_IOC` with `time_in_force: IOC` for a limit followed by cancellation of its remaining shares. The one-second cancellation clock starts when the exact ticket is verified. An unnumbered acceptance stays in reconciliation. Linking an independently verified ticket resumes the original IOC and preserves partial fills. The listener also accepts the previous `LIMIT_ORDER_FOK` spelling for retained commands.
 
 ### Worker latency
 
