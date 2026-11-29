@@ -3,7 +3,7 @@ import json
 import time
 
 import pytest
-import test_api_trading as fixtures
+from . import test_api_trading as fixtures
 from fangde.workflows import OrderJournal
 
 
