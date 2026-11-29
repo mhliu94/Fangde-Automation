@@ -1,7 +1,8 @@
 """Signed Fangde API with account-bound, optional password session renewal."""
 from __future__ import annotations
 from fangde import latency
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
 import hashlib
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -120,21 +122,28 @@ class ApiClient:
         self.settings, self.opener = settings, opener
     @classmethod
     def from_settings(cls, settings): return cls(settings)
+    def _bound_state(self):
+        # save_session publishes one complete private file by atomic rename.
+        # A read can validate its own immutable account-bound token snapshot
+        # without waiting behind another request's trading-token renewal.
+        state = load_session(self.settings.session_path)
+        identity = state["identity"]
+        if (identity["account_id"] != str(self.settings.require("fangde.accountId")) or
+                identity["subject_sha256"] != self.settings.require("api.subjectSha256")):
+            raise AuthenticationRequired("Session belongs to a different account. Import the matching export.")
+        if 'authentication' in state:
+            from .authentication import validate_profile
+            validate_profile(state)
+        return state
+
     @contextmanager
     def _session(self):
         with fair_thread_lock(str(self.settings.session_path)), \
                 EmulatorLock(Path(str(self.settings.session_path)+'.lock'),300):
-            state = load_session(self.settings.session_path)
-            identity = state["identity"]
-            if (identity["account_id"] != str(self.settings.require("fangde.accountId")) or
-                    identity["subject_sha256"] != self.settings.require("api.subjectSha256")):
-                raise AuthenticationRequired("Session belongs to a different account. Import the matching export.")
-            if 'authentication' in state:
-                from .authentication import validate_profile
-                validate_profile(state)
-            yield state
+            yield self._bound_state()
+
     def account_context(self):
-        with self._session() as state: return dict(state["identity"])
+        return dict(self._bound_state()["identity"])
     @latency.timed("broker_request", "_send", arg=3)
     def _send(self, state, method, path, fields):
         if set(fields) & {"token", "tradeToken", "_t", "_sign"}:
@@ -152,7 +161,11 @@ class ApiClient:
         else:
             body=encoded
             headers["Content-Type"]="application/x-www-form-urlencoded"
-        opener=self.opener or fd.Client(state).opener
+        if (method, path) in READ_PATHS.values():
+            prepared = getattr(self, "_read_opener", None)
+        else:
+            prepared = getattr(self, "_financial_opener", None)
+        opener = self.opener or prepared or fd.Client(state).opener
         start=time.monotonic()
         try:
             with opener.open(Request(url,data=body,headers=headers,method=method),
@@ -196,10 +209,11 @@ class ApiClient:
             fields={"force":"1","category":"0","bs_flag":"B,S"}
         elif endpoint in ("positions","summary"): fields.setdefault("force","1")
         needs_trade = endpoint in ('positions','summary','order_history','order_detail')
-        with self._session() as state:
-            if ('authentication' in state and (not state['session'].get('token')
-                    or (needs_trade and not state['session'].get('trade_token')))):
-                return self._read_authenticated(state,*READ_PATHS[endpoint],fields,needs_trade=needs_trade)
+        state = self._bound_state()
+        if ('authentication' in state and (not state['session'].get('token')
+                or (needs_trade and not state['session'].get('trade_token')))):
+            with self._session() as latest:
+                return self._read_authenticated(latest,*READ_PATHS[endpoint],fields,needs_trade=needs_trade)
         # Normal reads use an account-validated, private snapshot of the tokens.
         # Holding the renewal/write lock across network I/O would make a slow
         # portfolio request block the independent half-second order poller.
@@ -251,8 +265,123 @@ class ApiClient:
             return {'ok':True,'account_id':state['identity']['account_id'],
                     'login_restored':True,'trading_unlocked':True,'holdings_verified':True}
 
+@dataclass(frozen=True, repr=False)
+class _WriteLoginCheck:
+    client: object
+    token_digest: bytes
+    checked_at: float
+    error: AuthenticationRequired | None = None
+
+
+@dataclass(repr=False)
+class _CancelCheck:
+    client: object
+    order_id: str
+    credentials: tuple
+    checked_at: float
+    used: bool = False
+
+
 class TradingApiClient(ApiClient):
-    def write(self, operation, body, *, before_send):
+    def start_preconnect(self):
+        self._cancel_turn = threading.Condition()
+        self._priority_tickets = set()
+        self._ioc_reads = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fangde-ioc-login-read")
+        self._ticket_checks = {}
+        if self.opener is None:
+            from .prepared_https import PreparedHTTPS, ReadOnlyHTTPS, prepared_opener
+            self._prepared_https = PreparedHTTPS(float(self.settings.get("api.requestTimeoutSeconds", 15)))
+            self._financial_opener = prepared_opener(self._prepared_https)
+            self._read_opener = ReadOnlyHTTPS(HOST.removeprefix("https://"), READ_PATHS.values(),
+                                              self._prepared_https.context, int(self.settings.get("api.maxResponseBytes", 4194304)))
+
+    def close_preconnect(self):
+        self._ioc_reads.shutdown(wait=True, cancel_futures=True)
+        self._ticket_checks.clear()
+        prepared = getattr(self, "_prepared_https", None)
+        if prepared is not None:
+            self._read_opener.close()
+            prepared.close()
+            self._financial_opener = self._prepared_https = self._read_opener = None
+
+    @contextmanager
+    def prioritize_cancel(self, identifier):
+        with self._cancel_turn:
+            self._priority_tickets.add(identifier)
+        try:
+            yield
+        finally:
+            self._release_cancel(identifier)
+
+    def _release_cancel(self, identifier):
+        turn = getattr(self, "_cancel_turn", None)
+        if turn is not None:
+            with turn:
+                self._priority_tickets.discard(identifier)
+                turn.notify_all()
+
+    def _await_financial_turn(self):
+        turn = getattr(self, "_cancel_turn", None)
+        if turn is not None:
+            with turn:
+                turn.wait_for(lambda: not self._priority_tickets)
+
+    def prepare_login_check(self):
+        """Check the current login during this order's other independent reads."""
+        state = self._bound_state()
+        prepared = getattr(self, "_prepared_https", None)
+        if prepared is not None:
+            prepared.prime(HOST.removeprefix("https://"), 2)
+        token = state["session"].get("token")
+        if "authentication" not in state or not token:
+            return None
+        try:
+            self._send(state, *READ_PATHS["accounts"], {})
+        except AuthenticationRequired as exc:
+            return _WriteLoginCheck(self, hashlib.sha256(token.encode()).digest(), time.monotonic(),exc)
+        return _WriteLoginCheck(self, hashlib.sha256(token.encode()).digest(), time.monotonic())
+
+    @staticmethod
+    def _credentials(state):
+        session = state["session"]
+        return (state["identity"]["account_id"], state["identity"]["subject_sha256"],
+                hashlib.sha256(session["token"].encode()).digest(),
+                hashlib.sha256(session["trade_token"].encode()).digest())
+
+    def _authorize_write(self, state, login_check):
+        from .authentication import PasswordAuthentication
+        workflow_step("validate_login")
+        token = state["session"].get("token")
+        current = (isinstance(login_check, _WriteLoginCheck) and login_check.client is self and token
+                   and login_check.token_digest == hashlib.sha256(token.encode()).digest()
+                   and 0 <= time.monotonic() - login_check.checked_at <= 2)
+        if not current or login_check.error:
+            self._read_authenticated(state, *READ_PATHS["accounts"], {}, needs_trade=False,
+                                     initial_error=login_check.error if current else None)
+        workflow_step("unlock_trading")
+        opener = self.opener or getattr(self, "_financial_opener", None)
+        PasswordAuthentication(self.settings, opener).renew(state, "trade")
+
+    def prepare_cancel(self, identifier):
+        turn = getattr(self, "_cancel_turn", None)
+        with turn if turn is not None else nullcontext():
+            pending = getattr(self, "_ticket_checks", {}).pop(identifier, None)
+        try:
+            login = pending.result() if pending is not None else self.prepare_login_check()
+        except TransportError:
+            if pending is None:
+                raise
+            login = self.prepare_login_check()
+        with self._session() as state:
+            if "authentication" in state:
+                self._authorize_write(state, login)
+                return _CancelCheck(self, identifier, self._credentials(state), time.monotonic())
+        return None
+
+    def submit_ioc(self, body, *, before_send, login_check=None):
+        return self.write("submit", body, before_send=before_send, login_check=login_check, prepare_ioc=True)
+
+    def write(self, operation, body, *, before_send, login_check=None, cancel_check=None, prepare_ioc=False):
         if operation=="withdraw":
             number=body.get("order_id")
             if not isinstance(number,str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}",number):
@@ -276,27 +405,50 @@ class TradingApiClient(ApiClient):
                 "market_price":reference,"duration_type":"DayOrder","valid_end_date":"",
                 "extended_trading":"1" if extended else "0","coupon_id":"","need_transfer":""}
         else: raise ValueError("Unsupported Fangde write operation.")
+        if operation == "submit":
+            self._await_financial_turn()
         with self._session() as state:
             if 'authentication' in state:
-                # Holdings can succeed without validating the saved trading token.
-                # Verify/renew login, then explicitly unlock trading for this write.
-                # Keep both steps before the durable send marker; never replay a write.
-                from .authentication import PasswordAuthentication
-                workflow_step("validate_login")
-                self._read_authenticated(state,*READ_PATHS['accounts'],{},needs_trade=False)
-                workflow_step("unlock_trading")
-                PasswordAuthentication(self.settings,self.opener).renew(state,'trade')
+                # The cancel's own fresh password unlock may finish alongside
+                # the order-detail lookup. Only this exact write can consume it.
+                authorized = (operation == "withdraw" and isinstance(cancel_check, _CancelCheck)
+                              and not cancel_check.used and cancel_check.client is self
+                              and cancel_check.order_id == body["order_id"] and state["session"].get("trade_token")
+                              and not any(state["authentication"].get("blocked", {}).values())
+                              and self._credentials(state) == cancel_check.credentials
+                              and 0 <= time.monotonic() - cancel_check.checked_at <= 2)
+                if authorized:
+                    cancel_check.used = True
+                else:
+                    self._authorize_write(state, login_check)
             if not state["session"].get("trade_token"):
                 raise AuthenticationRequired("Unlock trading in Fangde and export the trading token first.")
             workflow_step("submit" if operation=="submit" else "cancel")
             before_send()
-            data=self._send(state,"POST",path,fields).payload["data"]
+            pending = None
+            if prepare_ioc and operation == "submit" and getattr(self, "_ioc_reads", None) is not None:
+                # This is only an account-list read. The cancel gets its own
+                # password unlock after a verified original order number exists.
+                from .diagnostics import read_context
+                pending = self._ioc_reads.submit(read_context().run, self.prepare_login_check)
+            try:
+                data = self._send(state, "POST", path, fields).payload["data"]
+            finally:
+                if operation == "withdraw":
+                    self._release_cancel(body["order_id"])
             if operation=="submit":
                 if isinstance(data, str) and re.fullmatch(r"[0-9]{8}US[0-9]+", data):
-                    return {"order_id_str": data}
-                if not isinstance(data,dict) or data.get("order_no") in (None, ""):
+                    identifier = data
+                elif not isinstance(data,dict) or data.get("order_no") in (None, ""):
                     raise AcceptedWithoutOrderNumber("Successful Fangde submission omitted order_no.")
-                if not isinstance(data["order_no"], str):
+                elif not isinstance(data["order_no"], str):
                     raise TransportError("No exact order number returned. Do not resubmit; reconcile manually.")
-                return {"order_id_str":data["order_no"]}
+                else:
+                    identifier = data["order_no"]
+                if pending is not None:
+                    with self._cancel_turn:
+                        self._ticket_checks[identifier] = pending
+                        if len(self._ticket_checks) > 8:
+                            self._ticket_checks.pop(next(iter(self._ticket_checks)))
+                return {"order_id_str": identifier}
             return data

@@ -50,11 +50,16 @@ class Sequence:
             index=0
             # These fresh preflight reads can arrive in either order. Writes
             # and session renewal still have to match the exact expected sequence.
-            pairs=({"/app/setting/global","/quotes/stock/detail"},
-                   {"/trade/index/portfolio","/trade/index/todayOrder"})
-            if (len(self.items)>=2 and actual==self.items[1][0]
-                    and {self.items[0][0],actual} in pairs):
-                index=1
+            independent={"/app/setting/global","/quotes/stock/detail","/trade/index/portfolio","/trade/index/todayOrder",
+                         "/user/index/account_list"}
+            group=set()
+            for i,(path,_) in enumerate(self.items[:5]):
+                if path not in independent or path in group:
+                    break
+                group.add(path)
+                if path==actual:
+                    index=i
+                    break
             if self.items[index][0]!=actual:raise AssertionError('Unexpected endpoint')
             path,result=self.items.pop(index)
         if isinstance(result,Exception):raise result
@@ -180,6 +185,92 @@ class AuthenticationTests(unittest.TestCase):
         for identifier in ('first','second'):
             self.assertEqual(client.write('submit',self.ticket(),before_send=lambda:None)['order_id_str'],identifier)
         self.assertEqual(parse_qs(self.opener.calls[-1].data.decode())['tradeToken'],['next-trade'])
+
+    def test_read_pool_refuses_financial_and_foreign_routes_before_dial(self):
+        from fangde.api import READ_PATHS
+        from fangde.prepared_https import ReadOnlyHTTPS
+        from urllib.request import Request
+        pool = ReadOnlyHTTPS("example.invalid", READ_PATHS.values(), None, 4096)
+        for url in ("https://example.invalid/trade/index/orderActionAdd", "https://other.invalid/app/setting/global"):
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                pool.open(Request(url), timeout=1)
+        pool.close()
+
+    def test_prepared_login_does_not_dispatch_for_an_unnumbered_order(self):
+        from fangde.api import AcceptedWithoutOrderNumber
+        cancel = "/trade/index/orderActionCancel"
+        for numbered in (True, False):
+            with self.subTest(numbered=numbered):
+                save_session(self.settings.session_path, self.state)
+                checked = threading.Event()
+                calls = []
+                def open_request(request, **kwargs):
+                    path = urlsplit(request.full_url).path
+                    calls.append(path)
+                    if path == ACCOUNTS:
+                        if calls.count(ACCOUNTS) == 2:
+                            checked.set()
+                        data = ok()
+                    elif path == UNLOCK_PATH:
+                        data = unlock()
+                    elif path == ADD:
+                        assert checked.wait(2)
+                        data = ok({"order_no":"exact"} if numbered else {})
+                    else:
+                        assert path == cancel and numbered
+                        data = ok()
+                    return io.BytesIO(json.dumps(data).encode())
+                client = TradingApiClient(self.settings, opener=Mock(open=open_request))
+                client.start_preconnect()
+                try:
+                    if numbered:
+                        response = client.submit_ioc(self.ticket(), before_send=lambda:None)
+                        assert response["order_id_str"] == "exact" and cancel not in calls
+                        proof = client.prepare_cancel("exact")
+                        client.write("withdraw", {"order_id":"exact"}, before_send=lambda:None, cancel_check=proof)
+                    else:
+                        with self.assertRaises(AcceptedWithoutOrderNumber):
+                            client.submit_ioc(self.ticket(), before_send=lambda:None)
+                        assert not client._ticket_checks
+                    assert calls.count(ADD) == 1 and calls.count(cancel) == int(numbered)
+                    assert calls.count(ACCOUNTS) == 2 and calls.count(UNLOCK_PATH) == 1 + int(numbered)
+                finally:
+                    client.close_preconnect()
+
+    def test_exact_cancel_gets_its_own_one_use_password_unlock(self):
+        cancel = "/trade/index/orderActionCancel"
+        client = self.client((ACCOUNTS, ok()), (UNLOCK_PATH, unlock()), (ADD, ok({"order_no":"exact"})),
+                             (ACCOUNTS, ok()), (UNLOCK_PATH, unlock()), (cancel, ok()))
+        client.write("submit", self.ticket(), before_send=lambda:None)
+        check = client.prepare_cancel("exact")
+        assert [urlsplit(q.full_url).path for q in self.opener.calls].count(UNLOCK_PATH) == 2
+        client.write("withdraw", {"order_id":"exact"}, before_send=lambda:None, cancel_check=check)
+        assert check.used and not self.opener.items
+
+    def test_invalid_cancel_authorization_requires_fresh_unlock(self):
+        cancel = "/trade/index/orderActionCancel"
+        for change in ("ticket","stop","age","rotated","used"):
+            with self.subTest(change=change):
+                save_session(self.settings.session_path, self.state)
+                client = self.client((ACCOUNTS, ok()), (UNLOCK_PATH, unlock()), (ACCOUNTS, ok()))
+                check = client.prepare_cancel("exact")
+                local = load_session(self.settings.session_path)
+                if change == "age":check.checked_at -= 5
+                if change == "used":check.used = True
+                if change == "rotated":local["session"]["trade_token"] = "later-token"
+                if change == "stop":local["authentication"]["blocked"]["trade"] = True
+                save_session(self.settings.session_path, local)
+                marker = Mock()
+                ticket = "other" if change=="ticket" else "exact"
+                if change == "stop":
+                    with self.assertRaises(AuthenticationRequired):
+                        client.write("withdraw", {"order_id":ticket}, before_send=marker, cancel_check=check)
+                    marker.assert_not_called()
+                else:
+                    self.opener.items.extend([(UNLOCK_PATH, unlock()), (cancel, ok())])
+                    client.write("withdraw", {"order_id":ticket}, before_send=marker, cancel_check=check)
+                    marker.assert_called_once()
+                assert not self.opener.items
 
     def test_failed_preflight_does_not_mark_or_dispatch_order(self):
         client=self.client((ACCOUNTS,ok()),(UNLOCK_PATH,{'status':1107}),(ACCOUNTS,ok()))

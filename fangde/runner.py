@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import signal
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .holdings_timer import HoldingsTimer, PositionProjection
+from .ticket_lane import submission_window
 from .config import Settings, execution_backend
 from .diagnostics import command_context, command_source_context, error_detail
 from .lock import EmulatorLock
@@ -195,7 +197,9 @@ class TradingRunner:
         self.lock_timeout = float(settings.get("automation.lockTimeoutSeconds", 300))
         self.running = True
         self._recovery_blocked = False
-        import threading
+        self._recovery_lock = threading.Lock()
+        self._recovery_generation = 0
+        self._runtime_reconciliation = False
         from .account_delta import AccountDeltaPublisher
         self._account_deltas = AccountDeltaPublisher(clock=lambda: time.monotonic())
         self._blocked_wait = threading.Event()
@@ -203,7 +207,40 @@ class TradingRunner:
         self.holdings_timer = None
         self._first_checkpoint = True
 
+    def _followup_failure(self, command_id, error):
+        from .api import AuthenticationRequired
+        if isinstance(error, AuthenticationRequired):
+            self._authentication_required(error)
+        else:
+            self._hold_account()
+
+    def _hold_account(self):
+        with self._recovery_lock:
+            self._recovery_generation += 1
+            self._runtime_reconciliation = True
+
+    def _reconcile_account(self):
+        from .api_trading import OrderUncertain
+        with self._recovery_lock:
+            if not (self._recovery_blocked or self._runtime_reconciliation) or self.api_executor is None:
+                return
+            generation = self._recovery_generation
+        try:
+            self.api_executor.recover_pending()
+        except OrderUncertain:
+            return
+        lane = getattr(self.api_executor, "ticket_lane", None)
+        if lane is not None and any(row["state"] == "blocked" for row in lane.pending()):
+            return
+        with self._recovery_lock:
+            if generation == self._recovery_generation:
+                self._runtime_reconciliation = self._recovery_blocked = False
+                self._blocked_wait.set()
+
     def _observe_positions(self, snapshots):
+        lane = getattr(getattr(self,"api_executor",None), "ticket_lane", None)
+        if lane is not None:
+            lane.observe(snapshots)
         if self.holdings is not None:
             try:
                 self.holdings.observe(snapshots)
@@ -226,6 +263,7 @@ class TradingRunner:
                     self._publish_orders(producer, result.get("orders", []))
                 except Exception as error:
                     LOG.error("Order status refresh failed error_type=%s", type(error).__name__)
+            self._reconcile_account()
             self.holdings.checkpoint(token, holdings_snapshot(result, self.settings, self._trading_enabled()))
             if self.backend == "api" and self.running:
                 (self.settings.work_dir / "api/authentication.json").unlink(missing_ok=True)
@@ -247,7 +285,7 @@ class TradingRunner:
         self.running = False
 
     def _trading_enabled(self) -> bool:
-        if self._recovery_blocked:
+        if self._recovery_blocked or self._runtime_reconciliation:
             return False
         try:
             return bool(json.loads(self.state_path.read_text(encoding="utf-8"))["tradingEnabled"])
@@ -393,8 +431,7 @@ class TradingRunner:
                         # Preserve the unresolved journal and Kafka offsets. Keep
                         # read-only account/order reporting available for reconciliation.
                         self._recovery_blocked = True
-                        LOG.error("Order reconciliation required; observation-only mode. "
-                                  "No commands will be consumed until reconciliation and restart.")
+                        LOG.error("Order reconciliation required. Command consumption resumes after verification.")
                     if self.api_executor is not None:
                         self.api_executor.price_books.start()
                 self._run_kafka()
@@ -420,6 +457,7 @@ class TradingRunner:
         LOG.error("Runner stopped intake: authentication_required. %s", error)
 
     def _run_kafka(self) -> None:
+        from .api_trading import OrderUncertain
         from .api import AuthenticationRequired
         try:
             from confluent_kafka import Consumer, KafkaException, Producer
@@ -458,9 +496,9 @@ class TradingRunner:
         self._write_pid()
         signal.signal(signal.SIGTERM, self._signal)
         signal.signal(signal.SIGINT, self._signal)
-        if not self._recovery_blocked:
+        subscribed = not self._recovery_blocked
+        if subscribed:
             consumer.subscribe([command_topic])
-        trading_enabled = self._trading_enabled()
         self.holdings = PositionProjection(lambda state, full:
             self._publish_account_update(producer, details_topic, state, full))
         self.holdings_timer = HoldingsTimer(lambda: self._holdings_tick(producer), interval)
@@ -478,11 +516,16 @@ class TradingRunner:
                 self.order_monitor = OrderMonitor(self, order_producer)
                 self.api_executor.on_order_observed = self.order_monitor.wake
                 self.order_monitor.start()
+            if self.backend == "api" and self.order_monitor is not None and callable(getattr(self.api_executor,"start_ticket_lane",None)):
+                self.api_executor.start_ticket_lane(self._followup_failure)
             self.holdings_timer.start(wait_initial=True)
             while self.running and not self.stop_path.exists():
                 if self._recovery_blocked:
                     self._blocked_wait.wait(min(0.5, poll_seconds))
                     continue
+                if not subscribed:
+                    consumer.subscribe([command_topic])
+                    subscribed = True
                 message = consumer.poll(poll_seconds)
                 if message is None:
                     continue
@@ -546,14 +589,20 @@ class TradingRunner:
                         self._set_trading_enabled(trading_enabled)
                         LOG.info("Trading state changed command_id=%s trading_enabled=%s.",
                                  command_id, trading_enabled)
-                    elif plan.kind != "cancel" and not trading_enabled:
+                    elif plan.kind in {"market", "limit"} and self._runtime_reconciliation:
+                        command_outcome, command_reason = "ignored", "account_reconciliation"
+                        self._reject_unsubmitted(command, "Account has an unresolved ticket; reconciliation required")
+                    elif plan.kind != "cancel" and not self._trading_enabled():
                         command_outcome, command_reason = "ignored", "trading_disabled"
                         self._reject_unsubmitted(command, "Trading disabled before submission")
                     else:
                         command_stage = "execute"
                         LOG.info("Executing %s command_id=%s.", plan.name, command_id)
-                        with latency.span("command_execution", plan.kind, command):
-                            self._operation(plan.kind, plan.arguments)
+                        with latency.span("command_execution", plan.kind, command), submission_window(
+                                lambda: not self.running or command_is_stale(command, maximum_age)):
+                            outcome = self._operation(plan.kind, plan.arguments)
+                            if isinstance(outcome,dict) and outcome.get("completion_pending"):
+                                command_outcome = "acknowledged_pending"
                     command_stage = "commit"
                     consumer.commit(message=message, asynchronous=False)
                     committed = True
@@ -563,6 +612,8 @@ class TradingRunner:
                     command_reason = type(error).__name__
                     LOG.error("Command processing failed command_id=%s stage=%s error_type=%s error=%r.",
                               command_id, command_stage, type(error).__name__, error_detail(error, self.settings))
+                    if isinstance(error, OrderUncertain):
+                        self._hold_account()
                     if isinstance(error, AuthenticationRequired):
                         # Stop intake on unresolved authentication. The journal
                         # prevents replay if the failure followed dispatch; age
@@ -592,6 +643,8 @@ class TradingRunner:
                     if source_token is not None:
                         command_source_context.reset(source_token)
         finally:
+            if self.backend == "api" and callable(getattr(self.api_executor,"stop_ticket_lane",None)):
+                self.api_executor.stop_ticket_lane()
             self.holdings_timer.close()
             if self.order_monitor is not None:
                 self.order_monitor.close()

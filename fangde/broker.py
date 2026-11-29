@@ -9,6 +9,7 @@ from .diagnostics import logged_workflow, read_context, workflow_attempt, workfl
 from .workflows import (WorkflowBase, OrderUncertain, OrderFailed, OrderJournal, decimal,
                         order_id, ACTIVE, TERMINAL)
 from .orders import OrderAutomation
+from .lock import EmulatorLock
 
 LOG=logging.getLogger("fangde")
 NORMAL_STATUS={"0":"NotReported","1":"WaitToNew","2":"NewStatus","3":"PendingCancelStatus",
@@ -83,13 +84,15 @@ def market_session(now=None):
     raise ValueError("US market is closed or overnight; market command was not queued.")
 
 class ApiTrading(WorkflowBase):
+    def _read_together(self, first, *others):
+        # Each read takes its own authenticated snapshot of the session. The
+        # original command thread validates every response before any write.
+        with ThreadPoolExecutor(max_workers=len(others), thread_name_prefix="fangde-preflight") as reads:
+            pending = [reads.submit(read_context().run, operation) for operation in others]
+            return (first(), *(item.result() for item in pending))
+
     def _read_pair(self, first, second):
-        # Only independent reads use this path. Both finish under the outer
-        # order operation lock before any journal dispatch marker or write.
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fangde-preflight") as reads:
-            pending = reads.submit(read_context().run, second)
-            left = first()
-            return left, pending.result()
+        return self._read_together(first, second)
 
     def poll_order_status(self):
         """Independent read-only polling, including exact IDs missing from today.
@@ -222,7 +225,9 @@ class ApiTrading(WorkflowBase):
 
     @logged_workflow
     def query(self, *, include_orders=True):
-        with self._lock():
+        guard = self._lock() if include_orders else EmulatorLock(self.directory / "holdings-read.lock",
+            float(self.settings.get("automation.lockTimeoutSeconds", 300)))
+        with guard:
             workflow_attempt(1)
             data=self._read("positions")
             if not isinstance(data,dict) or not isinstance(data.get("products"),list) or not isinstance(data.get("cash"),list):
@@ -264,14 +269,15 @@ class ApiTrading(WorkflowBase):
             return {"queriedAt":observed.isoformat(),"cash":{"balances":balances},"positions":positions,
                     "orders":snapshots,"orderStatusErrors":errors}
 
-    def _guard_sell(self,counter,quantity):
+    def _guard_sell(self,counter,quantity,portfolio=None):
         symbol=counter.split("/")[-1]
-        data, orders = self._read_pair(lambda: self._read("positions"), self._orders)
+        data, orders = portfolio if portfolio is not None else self._read_pair(lambda: self._read("positions"), self._orders)
         rows=[row for row in data.get("products",[]) if row.get("exchange")=="US" and row.get("symbol")==symbol]
         if len(rows)!=1: raise ValueError("No unambiguous US long holding exists for this sell.")
         owned,available=decimal(rows[0].get("qty")),decimal(rows[0].get("avail_sell_qty"))
         pending=Decimal(0)
         dormant=Decimal(0)
+        broker_reservations={}
         for order in orders:
             if order["counter_id"]!=counter or order["action"]!="2": continue
             if order["status"] not in ACTIVE|TERMINAL: raise ValueError("Unknown sell status prevents an availability check.")
@@ -285,6 +291,11 @@ class ApiTrading(WorkflowBase):
                     dormant+=remaining
                 else:
                     pending+=remaining
+                    broker_reservations[order_id(order)]=remaining
+        lane=getattr(self,"ticket_lane",None)
+        if lane is not None:
+            for ticket,(remaining,_) in lane.reservations("SELL",symbol).items():
+                pending+=max(Decimal(0),remaining-broker_reservations.get(ticket,Decimal(0)))
         effective=max(Decimal(0),min(available,owned-pending))
         workflow_step("check_sell_availability", sellAvailability={
             "owned":str(owned),"brokerAvailable":str(available),
@@ -301,9 +312,17 @@ class ApiTrading(WorkflowBase):
         self._guard_submission()
         quantity=exact_positive(quantity,"quantity")
         if decimal(quantity)!=decimal(quantity).to_integral_value(): raise ValueError("Whole shares are required.")
-        global_rules, security = self._read_pair(
+        lane = getattr(self,"ticket_lane",None)
+        buy_holds = lane.reservations("BUY") if lane and side=="Buy" else {}
+        if buy_holds and price is None:
+            raise ValueError("A new market buy needs a verified price cap while other buys are open")
+        portfolio_reads = (lambda: self._read("positions"), self._orders) if side == "Sell" else ()
+        if buy_holds:
+            portfolio_reads = (lambda: self._read("positions"),)
+        global_rules, security, *portfolio = self._read_together(
             lambda: self._read("settings"),
             lambda: self._read("security", {"symbol": symbol, "exchange": "US"}),
+            *portfolio_reads,
         )
         broker_settings=global_rules.get("FDHongKong",{})
         types=[r for r in broker_settings.get("order_type",[]) if r.get("exchange")=="US"]
@@ -315,7 +334,15 @@ class ApiTrading(WorkflowBase):
         if security.get("symbol")!=symbol or security.get("exchange")!="US" or str(security.get("is_delisted","0"))=="1":
             raise ValueError("Security identity is unavailable or delisted.")
         counter="ST/US/"+symbol
-        previous_ids = self._guard_sell(counter,quantity) if side == "Sell" else None
+        if buy_holds:
+            balances=[r for r in portfolio[0].get("cash",[]) if r.get("ccy")=="USD"]
+            if len(balances)!=1:
+                raise ValueError("Cannot verify USD cash for overlapping buy orders")
+            available=min(decimal(balances[0].get("amt")),decimal(balances[0].get("avail_amt")))
+            reserved=sum(qty*limit for qty,limit in buy_holds.values())
+            if decimal(quantity) * decimal(OrderAutomation.order_price(price, side)) + reserved > available:
+                raise ValueError("Buy exceeds verified USD cash after outstanding reservations")
+        previous_ids = self._guard_sell(counter,quantity,portfolio) if side == "Sell" else None
         session=market_session() if price is None else "limit"
         extended=price is not None or session!="regular"
         if price is None and extended and not self.settings.get("api.extendedHoursMarketOrders",True):

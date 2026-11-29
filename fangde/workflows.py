@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+import copy
 import hashlib
 import json
 import logging
@@ -14,6 +16,7 @@ from .api import AcceptedWithoutOrderNumber, ApiError, SessionError, TransportEr
 from .diagnostics import command_context, command_source_context, logged_workflow, workflow_attempt, workflow_retry, workflow_step
 from .lock import EmulatorLock
 from .orders import OrderAutomation
+from .ticket_lane import AlreadyCancelling, TicketLane, check_submission_window, claim_managed_cancel
 
 LOG = logging.getLogger("fangde")
 TERMINAL = {"FilledStatus", "CanceledStatus", "PartialWithdrawal", "RejectedStatus", "ExpiredStatus"}
@@ -142,6 +145,78 @@ class WorkflowBase:
         if self.on_order_observed:
             self.on_order_observed()
 
+    def start_ticket_lane(self, on_failure=None):
+        if isinstance(self.client, TradingApiClient):
+            self.client.start_preconnect()
+        self.ticket_lane = TicketLane(self.directory / "ticket-work.sqlite3", self.journal.account, self._settle_ticket,
+                                      on_failure=on_failure,blocked_error=OrderUncertain)
+        # An accepted ticket or a pending cancellation can survive the runner.
+        from .order_status import OrderStatusPublisher
+        publisher = OrderStatusPublisher(self.settings)
+        for record in self.journal.records():
+            result = record.get("result") or {}
+            ticket = record.get("order_id")
+            if not ticket or result.get("status") not in ACTIVE:
+                continue
+            owner = self.ticket_lane.owner(ticket)
+            if owner and owner[1] == "done":
+                continue
+            if owner is None:
+                intent = record["intent"]
+                self.ticket_lane.register(record["command_id"], ticket, intent["symbol"], intent["side"].upper(),
+                                          intent["quantity"], record["request"].get("price"), resting_fill=result["filledQty"])
+            report = publisher._read(ticket)
+            latest = (report.get("queued") or [report.get("pending") or report.get("published")])[-1]
+            if latest:
+                self.ticket_lane.observe([latest])
+        for item in self.ticket_lane.pending():
+            self.ticket_lane.submit(item["command"])
+
+    def stop_ticket_lane(self):
+        lane = getattr(self, "ticket_lane", None)
+        if lane is not None:
+            lane.close()
+            self.ticket_lane = None
+            if isinstance(self.client, TradingApiClient):
+                self.client.close_preconnect()
+
+    def _settle_ticket(self, key):
+        worker = copy.copy(self)
+        worker.journal = OrderJournal(self.journal.directory, self.journal.account, self.journal.ioc_wait_seconds)
+        token = command_context.set(key)
+        try:
+            with worker._completion_lock(key):
+                record = worker.journal.read(key)
+                if not record or not record.get("order_id") or not record.get("sent_at"):
+                    raise OrderUncertain("Follow-up has no verified original ticket")
+                if record.get("result"):
+                    result = record["result"]
+                elif record["phase"] == "rejected":
+                    self.ticket_lane.finish(key, terminal=True, filled=record.get("confirmed_fill", "0"))
+                    return
+                else:
+                    result = worker._finish_order(record, key, bool(record["intent"].get("kill")))
+                self.ticket_lane.finish(key, terminal=result["status"] in TERMINAL, filled=result["filledQty"])
+        except OrderFailed:
+            record = worker.journal.read(key)
+            self.ticket_lane.finish(key, terminal=True, filled=record.get("confirmed_fill", "0"))
+        finally:
+            command_context.reset(token)
+
+    def _completion_lock(self, key):
+        name = self.journal.path(key).with_suffix(".lock").name
+        return EmulatorLock(self.directory / "ticket-locks" / name, float(self.settings.get("automation.lockTimeoutSeconds", 300)))
+
+    def _handoff(self, record, key):
+        ticket = record["order_id"]
+        intent = record["intent"]
+        self.ticket_lane.register(key, ticket, intent["symbol"], intent["side"].upper(),
+                                  intent["quantity"], record["request"].get("price"))
+        record["phase"] = "managed"
+        self.journal.save(key, record)
+        self.ticket_lane.submit(key)
+        return {"ok":True, "submitted":True, "orderId":ticket, "completion_pending":True, "kill":intent["kill"]}
+
     def _lock(self):
         return EmulatorLock(self.directory / "operation.lock", float(self.settings.get("automation.lockTimeoutSeconds", 300)))
 
@@ -173,7 +248,10 @@ class WorkflowBase:
 
 
     def _guard_submission(self):
+        lane = getattr(self, "ticket_lane", None)
+        managed = {(row["command"],row["ticket"]) for row in lane.pending() if row["state"]=="active"} if lane else set()
         if any(row.get("sent_at") and row.get("phase") not in {"finished", "rejected"}
+               and not (row.get("phase")=="managed" and (row.get("command_id"),row.get("order_id")) in managed)
                for row in self.journal.records()):
             raise OrderUncertain("A previous submission is unresolved; reconcile the order journal before placing another order.")
 
@@ -241,7 +319,7 @@ class WorkflowBase:
         if remaining > 0:
             self.sleeper(remaining)
 
-    def _cancel_one(self, identifier, record, key, *, verified_row=None):
+    def _cancel_one(self, identifier, record, key, *, verified_row=None, cancel_check=None):
         workflow_step("confirm_cancel", orderId=identifier)
         row = verified_row if verified_row is not None else self._detail(identifier)
         if verified_row is not None and row["status"] not in TERMINAL and not row.get("cancelable"):
@@ -258,11 +336,23 @@ class WorkflowBase:
             body = {"order_id": identifier, "order_id_str": identifier}
             def sent():
                 self._wait_ioc_deadline(record)
+                claim_managed_cancel(self.directory / "ticket-work.sqlite3", self.journal.account, identifier)
                 record["cancel_sent_at"] = time.time()
                 self.journal.save(key, record)
             try:
-                self.client.write("withdraw", body, before_send=sent)
+                check = getattr(self.client,"prepare_login_check",None) if getattr(self,"ticket_lane",None) else None
+                options = {}
+                if cancel_check is not None:
+                    options["cancel_check"] = cancel_check
+                elif check is not None:
+                    options["login_check"] = check()
+                self.client.write("withdraw", body, before_send=sent, **options)
+            except AlreadyCancelling:
+                pass
             except (ApiError, SessionError):
+                lane = getattr(self, "ticket_lane", None)
+                if lane is not None and record.get("cancel_sent_at"):
+                    lane.block_ticket(identifier)
                 workflow_retry("Cancel response was not confirmed; checking its order status")
         # A cancel acknowledgment is not a terminal status. Never treat absence of a
         # Cancel button or a timeout as successful cancellation.
@@ -275,7 +365,7 @@ class WorkflowBase:
                 return row
         raise OrderUncertain("Cancellation is still unconfirmed; no additional cancel was sent.", submitted=bool(record.get("request")))
 
-    def _order(self, symbol, quantity, side, price=None, *, kill=False, dry_run=False, no_submit=False):
+    def _order(self, symbol, quantity, side, price=None, *, kill=False, dry_run=False, no_submit=False, recovery=False):
         symbol = OrderAutomation.normalize_symbol(symbol)
         side = OrderAutomation.normalize_side(side)
         quantity = OrderAutomation.positive_number(quantity, "quantity")
@@ -299,9 +389,25 @@ class WorkflowBase:
                     return {**record["result"], "deduplicated": True}
                 if record["phase"] == "rejected":
                     raise ValueError("This command was previously rejected; use a new command ID for a new intent.")
+            lane = getattr(self, "ticket_lane", None)
+            if not recovery and record and record["phase"] == "managed" and lane:
+                return {"ok":True, "submitted":True, "orderId":record["order_id"], "completion_pending":True, "deduplicated":True}
             if not record or record["phase"] == "prepared":
+                if lane and price is None:
+                    lane.await_capacity(exclusive=True)
                 workflow_step("prepare_ticket")
-                body, pricing, previous_ids = self._prepare(symbol, quantity, side, price)
+                # Read-only preflight can run while verified tickets are settling.
+                # If capacity still fills the account afterwards, refresh the
+                # observations before dispatching against the newly available slot.
+                while True:
+                    check_login = getattr(self.client, "prepare_login_check", None) if lane else None
+                    if check_login is None:
+                        prepared, login_check = self._prepare(symbol, quantity, side, price), None
+                    else:
+                        prepared, login_check = self._read_pair(lambda: self._prepare(symbol, quantity, side, price), check_login)
+                    body, pricing, previous_ids = prepared
+                    if lane is None or not lane.await_capacity(exclusive=price is None):
+                        break
                 # Local correlation only; Fangde has no verified request-ID lookup.
                 previous = [int(row["request"]["client_request_id"]) for row in self.journal.records() if row.get("request")]
                 request_id = str(max([time.time_ns() // 1_000_000, *[x + 1 for x in previous]]))
@@ -314,11 +420,17 @@ class WorkflowBase:
                     record["source"] = dict(command_source_context.get())
                 self.journal.save(key, record)
                 def sent():
+                    check_submission_window()
+                    if lane:
+                        lane.check_writable()
                     record.update(phase="dispatched", sent_at=time.time())
                     self.journal.save(key, record)
                 workflow_step("submit", pricing=pricing)
                 try:
-                    response = self.client.write("submit", body, before_send=sent)
+                    options = {"login_check": login_check} if login_check is not None else {}
+                    submit_ioc = getattr(self.client, "submit_ioc", None) if lane and kill and price is not None else None
+                    response = (submit_ioc(body, before_send=sent, **options) if submit_ioc else
+                                self.client.write("submit", body, before_send=sent, **options))
                     record.update(order_id=order_id(response), phase="accepted")
                     self.journal.save(key, record)
                 except AcceptedWithoutOrderNumber as error:
@@ -349,29 +461,54 @@ class WorkflowBase:
             if record["phase"] == "ambiguous" or record["phase"] == "dispatched":
                 workflow_retry("Submission response is ambiguous; reconciling without resubmission")
                 workflow_attempt(2)
-            workflow_step("confirm_result")
-            try:
-                row = self._reconcile(record, key)
-                if kill and row["status"] not in TERMINAL:
-                    workflow_step("fok_cancel")
-                    row = self._cancel_one(record["order_id"], record, key, verified_row=row)
-                if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
-                    record.update(phase="rejected", broker_status=row["status"])
-                    self.journal.save(key, record)
-                    raise OrderFailed(row["status"])
-                result = {"ok": True, "submitted": True, "kill": kill, "result": "api_order",
-                          "status": row["status"], "filledPrice": row.get("executed_price", ""),
-                          "filledQty": row.get("executed_qty", "0"), "orderId": record["order_id"]}
-                if record.get("pricing"):
-                    result["pricing"] = record["pricing"]
-                record.update(phase="finished", result=result)
-                self.journal.save(key, record)
+            if not recovery and lane and price is not None and record.get("order_id") and record["phase"] == "accepted":
+                return self._handoff(record,key)
+            with self._completion_lock(key):
+                record = self.journal.read(key)
+                if record.get("result"):
+                    return {**record["result"], "deduplicated":True}
+                result = self._finish_order(record, key, kill)
+                if lane:
+                    if result["status"] not in TERMINAL:
+                        lane.register(key, result["orderId"], symbol, side.upper(), quantity, record["request"].get("price"))
+                    lane.finish(key, terminal=result["status"] in TERMINAL, filled=result["filledQty"])
                 return result
-            except AuthenticationRequired:
-                raise
-            except (SessionError, ApiError, ValueError, OSError, KeyError) as error:
-                raise OrderUncertain("Order was acknowledged but confirmation failed; inspect its recorded order ID.",
-                                     submitted=bool(record.get("order_id"))) from error
+
+    def _confirm_order(self, record, key, kill):
+        managed = kill and getattr(self, "ticket_lane", None) and record.get("order_id")
+        prepare = getattr(self.client, "prepare_cancel", None) if managed else None
+        prioritize = getattr(self.client, "prioritize_cancel", None) if prepare and not record.get("cancel_sent_at") else None
+        with prioritize(record["order_id"]) if prioritize else nullcontext():
+            if prepare and record["phase"] in {"accepted", "managed"} and not record.get("cancel_sent_at"):
+                row, cancel_check = self._read_pair(lambda: self._reconcile(record, key), lambda: prepare(record["order_id"]))
+            else:
+                row, cancel_check = self._reconcile(record, key), None
+            if kill and row["status"] not in TERMINAL:
+                workflow_step("fok_cancel")
+                row = self._cancel_one(record["order_id"], record, key, verified_row=row, cancel_check=cancel_check)
+            return row
+
+    def _finish_order(self, record, key, kill):
+        workflow_step("confirm_result")
+        try:
+            row = self._confirm_order(record, key, kill)
+            if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
+                record.update(phase="rejected", broker_status=row["status"], confirmed_fill=row.get("executed_qty","0"))
+                self.journal.save(key, record)
+                raise OrderFailed(row["status"])
+            result = {"ok": True, "submitted": True, "kill": kill, "result": "api_order",
+                      "status": row["status"], "filledPrice": row.get("executed_price", ""),
+                      "filledQty": row.get("executed_qty", "0"), "orderId": record["order_id"]}
+            if record.get("pricing"):
+                result["pricing"] = record["pricing"]
+            record.update(phase="finished", result=result)
+            self.journal.save(key, record)
+            return result
+        except AuthenticationRequired:
+            raise
+        except (SessionError, ApiError, ValueError, OSError, KeyError) as error:
+            raise OrderUncertain("Order was acknowledged but confirmation failed; inspect its recorded order ID.",
+                                 submitted=bool(record.get("order_id"))) from error
 
     def recover_pending(self):
         """Reconcile interrupted commands before the runner accepts new work.
@@ -385,11 +522,14 @@ class WorkflowBase:
         for record in records:
             if not record.get("sent_at") or record.get("phase") in {"finished", "rejected"}:
                 continue
+            lane = getattr(self, "ticket_lane", None)
+            if lane and lane.owns(record["command_id"]):
+                continue
             intent = record["intent"]
             token = command_context.set(record["command_id"])
             try:
                 try:
-                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"], kill=intent["kill"])
+                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"], kill=intent["kill"], recovery=True)
                 except OrderFailed as error:
                     # The exact ticket was reconciled and its terminal failure
                     # saved. It cannot fill later or block startup indefinitely.
