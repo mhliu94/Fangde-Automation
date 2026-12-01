@@ -306,8 +306,6 @@ class ApiTrading(WorkflowBase):
             raise ValueError(f"Sell exceeds available long shares after pending sells: requested={quantity}, "
                              f"available={effective}, broker_available={available}, pending_submitted={pending}.")
 
-        return [order_id(order) for order in orders if order["counter_id"] == counter]
-
     def _prepare(self,symbol,quantity,side,price):
         self._guard_submission()
         quantity=exact_positive(quantity,"quantity")
@@ -316,9 +314,13 @@ class ApiTrading(WorkflowBase):
         buy_holds = lane.reservations("BUY") if lane and side=="Buy" else {}
         if buy_holds and price is None:
             raise ValueError("A new market buy needs a verified price cap while other buys are open")
-        portfolio_reads = (lambda: self._read("positions"), self._orders) if side == "Sell" else ()
-        if buy_holds:
-            portfolio_reads = (lambda: self._read("positions"),)
+        needs_positions = side == "Sell" or bool(buy_holds)
+        needs_orders = side == "Sell" or price is not None
+        portfolio_reads = []
+        if needs_positions:
+            portfolio_reads.append(lambda: self._read("positions"))
+        if needs_orders:
+            portfolio_reads.append(self._orders)
         global_rules, security, *portfolio = self._read_together(
             lambda: self._read("settings"),
             lambda: self._read("security", {"symbol": symbol, "exchange": "US"}),
@@ -342,7 +344,10 @@ class ApiTrading(WorkflowBase):
             reserved=sum(qty*limit for qty,limit in buy_holds.values())
             if decimal(quantity) * decimal(OrderAutomation.order_price(price, side)) + reserved > available:
                 raise ValueError("Buy exceeds verified USD cash after outstanding reservations")
-        previous_ids = self._guard_sell(counter,quantity,portfolio) if side == "Sell" else None
+        orders = portfolio[-1] if needs_orders else []
+        if side == "Sell":
+            self._guard_sell(counter,quantity,(portfolio[0], orders))
+        previous_ids = [order_id(row) for row in orders if row["counter_id"] == counter] if price is not None else None
         session=market_session() if price is None else "limit"
         extended=price is not None or session!="regular"
         if price is None and extended and not self.settings.get("api.extendedHoursMarketOrders",True):

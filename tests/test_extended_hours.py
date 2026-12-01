@@ -42,8 +42,9 @@ def setup_order(tmp_path):
                     ("/quotes/stock/detail", ok({"exchange": "US", "symbol": "AEHL"}))]
         if side == "SELL":
             sequence += [(PORTFOLIO, ok({"products": [{"exchange": "US", "symbol": "AEHL",
-                                                      "qty": "100", "avail_sell_qty": "100"}]})),
-                         ("/trade/index/todayOrder", ok({"list": []}))]
+                                                      "qty": "100", "avail_sell_qty": "100"}]}))]
+        if side == "SELL" or kind != "MARKET_ORDER":
+            sequence += [("/trade/index/todayOrder", ok({"list": []}))]
         sequence += [(ACCOUNTS, ok()),
                      (UNLOCK_PATH, {"status": 1102} if failure == "unlock" else unlock())]
         if failure != "unlock":

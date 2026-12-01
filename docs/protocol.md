@@ -30,12 +30,15 @@ Submit fields follow `BaseTradeService` and `PlaceOrderConformViewModel`: symbol
 exchange, side, order type, quantity, price, reference market price, validity,
 extended-session flag and the empty optional coupon/transfer fields. The market
 ticket's reference price behavior comes from `PlaceOrderData`. Fangde can return application-level success without an order number.
-The runner uses an exact broker ticket when supplied. For an ordinary limit
-sell with a successful unnumbered acknowledgement, it compares the account's
+The runner uses an exact broker ticket when supplied. For a limit buy or sell
+with a successful unnumbered acknowledgement, it compares the account's
 orders before submission and after acknowledgement. It requires exactly one
 new order for that symbol in the bounded send/acknowledgement window, matching
 side, type, quantity and price, then verifies the ticket by an independent
 detail read. It journals the link before publishing the correlated status.
+For an unnumbered IOC, the worker polls until exact detail shows a terminal
+status. It reports cumulative fills on the original command, including partial
+fills on a canceled ticket. An inferred working ticket cannot trigger a cancel.
 Timeouts, conflicting candidates and unverified IDs retain the reconciliation
 hold. Recovery never resends the submission.
 

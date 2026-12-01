@@ -186,6 +186,45 @@ class TradingTests(unittest.TestCase):
         self.assertNotIn("order_id", self.trading.journal.read("test-command"))
         self.assertEqual(len(self.writes("submit")), 1)
 
+    def test_unnumbered_ioc_buy_recovers_its_later_fill_after_restart(self):
+        from fangde.order_status import OrderStatusPublisher
+        self.accept_without_number()
+        self.broker.orders["existing"] = raw_order(order_no="existing", bs_flag="B", qty="2", price="2.28")
+        with self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
+        record = self.trading.journal.read("test-command")
+        self.assertEqual(record["phase"], "accepted_without_id")
+        self.assertEqual(record["before_order_ids"], ["existing"])
+        self.assertNotIn("order_id", record)
+        ticket = "9007199254740993123"
+        self.broker.orders[ticket].update(order_status="8", order_status_desc="全部成交", exec_qty="2", exec_price="2.28")
+        restarted = ApiTrading(self.settings, client=self.broker, price_books=self.books)
+        self.assertEqual(restarted.recover_pending()["recovered"], 1)
+        report = OrderStatusPublisher(self.settings)._read(ticket)["pending"]
+        self.assertEqual((report["command_id"], report["status"], report["filled_quantity"]), ("test-command", "FILLED", 2))
+        self.assertEqual(restarted.journal.read("test-command")["phase"], "finished")
+        self.assertEqual(restarted.recover_pending()["recovered"], 0)
+        self.assertEqual(len(self.writes("submit")), 1)
+        self.assertFalse(self.writes("withdraw"))
+
+    def test_unnumbered_ordinary_buy_requires_one_new_matching_order(self):
+        self.accept_without_number(duplicate=True)
+        with self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Buy")
+        self.assertNotIn("order_id", self.trading.journal.read("test-command"))
+        self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_unnumbered_ioc_sell_recovers_terminal_partial_fill_without_cancel(self):
+        self.accept_without_number()
+        with self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)
+        ticket = "9007199254740993123"
+        self.broker.orders[ticket].update(order_status="5", order_status_desc="部成部撤", exec_qty="1", exec_price="2.28")
+        self.trading.recover_pending()
+        result = self.trading.journal.read("test-command")["result"]
+        self.assertEqual((result["orderId"], result["status"], result["filledQty"]), (ticket, "PartialWithdrawal", "1"))
+        self.assertFalse(self.writes("withdraw"))
+
     def test_operator_reconciliation_matches_intent_without_resubmitting(self):
         self.broker.fail_submit=True
         with self.assertRaises(OrderUncertain):self.trading.limit_order('BIYA','2.28','2','Buy')
