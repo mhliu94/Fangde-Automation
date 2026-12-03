@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 import uuid
 
-from .api import ApiError, SessionError, TransportError, AuthenticationRequired, TradingApiClient, save_session
+from .api import AcceptedWithoutOrderNumber, ApiError, SessionError, TransportError, AuthenticationRequired, TradingApiClient, save_session
 from .diagnostics import command_context, command_source_context, logged_workflow, workflow_attempt, workflow_retry, workflow_step
 from .lock import EmulatorLock
 from .orders import OrderAutomation
@@ -57,9 +57,11 @@ def order_id(order: dict) -> str:
 
 class OrderJournal:
     """Durable per-command intent, acknowledgment and outcome, under a shared lock."""
-    def __init__(self, directory: Path, account: str):
+    def __init__(self, directory: Path, account: str, ioc_wait_seconds=1):
         self.directory = directory
         self.account = account
+        self.ioc_wait_seconds = ioc_wait_seconds
+        self._ioc_clock = None
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
@@ -74,12 +76,35 @@ class OrderJournal:
             record = json.loads(path.read_text())
             if not isinstance(record, dict) or record.get("account") != self.account or record.get("command_id") != key:
                 raise ValueError
+            # Existing journals already timestamp the write that stored the ID.
+            # An unnumbered acceptance is never evidence of a known ticket.
+            if record.get("order_id") and record.get("intent", {}).get("kill") and "ioc_cancel_due_at" not in record:
+                self._stamp_ioc(record, record.get("updated_at") or path.stat().st_mtime)
             return record
         except (ValueError, OSError):
             raise OrderUncertain("Order journal is unreadable; inspect it before trading.") from None
 
+    def _stamp_ioc(self, record, known_at):
+        record["ticket_known_at"] = known_at
+        record["ioc_cancel_due_at"] = known_at + self.ioc_wait_seconds
+
+    def ioc_remaining(self, record):
+        due = record.get("ioc_cancel_due_at")
+        if due is None:
+            return 0
+        key = (record["command_id"], record["order_id"], due)
+        if self._ioc_clock is None or self._ioc_clock[0] != key:
+            interval = due - record["ticket_known_at"]
+            remaining = min(interval, max(0, due - time.time()))
+            self._ioc_clock = key, time.monotonic() + remaining
+        return max(0, self._ioc_clock[1] - time.monotonic())
+
     def save(self, key: str, record: dict):
-        record["updated_at"] = time.time()
+        now = time.time()
+        if record.get("order_id") and record.get("intent", {}).get("kill") and "ioc_cancel_due_at" not in record:
+            self._stamp_ioc(record, now)
+            self.ioc_remaining(record)
+        record["updated_at"] = now
         save_session(self.path(key), record)
 
     def records(self):
@@ -103,7 +128,8 @@ class WorkflowBase:
         self.sleeper = sleeper
         self.directory = settings.work_dir / "api"
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.journal = OrderJournal(self.directory / "orders", str(settings.require("fangde.accountId")))
+        self.journal = OrderJournal(self.directory / "orders", str(settings.require("fangde.accountId")),
+                                    float(settings.get("api.fokWaitSeconds", 1)))
         self.on_order_observed = None
 
     def _observe_order(self, row, command_id=None):
@@ -153,23 +179,73 @@ class WorkflowBase:
 
 
 
+    @staticmethod
+    def _matches_ticket(row, request):
+        return (row.get("counter_id") == request["counter_id"] and str(row.get("action")) == request["action"]
+                and decimal(row["quantity"]) == decimal(request["quantity"])
+                and row.get("order_type") == request["order_type"]
+                and (request["order_type"] != "LO" or decimal(row["price"]) == decimal(request["price"])))
+
+    def _accepted_limit_candidate(self, record):
+        # Only a positive placement acknowledgement starts a correlation window.
+        if (record.get("phase") != "accepted_without_id" or "before_order_ids" not in record
+                or record["request"]["order_type"] != "LO"):
+            return None
+        sent, ack = record["sent_at"], record["acknowledged_at"]
+        if not 0 <= ack - sent <= 5:
+            return None
+        existing = set(record["before_order_ids"])
+        candidates = []
+        for row in self._orders():
+            if row["counter_id"] != record["request"]["counter_id"] or order_id(row) in existing:
+                continue
+            created = datetime.fromisoformat(row["submitted_at"]).timestamp()
+            if int(sent) <= created <= ack:
+                candidates.append(row)
+        if len(candidates) != 1 or not self._matches_ticket(candidates[0], record["request"]):
+            return None
+        identifier = order_id(candidates[0])
+        if any(r.get("intent") and r.get("order_id") == identifier for r in self.journal.records()):
+            return None
+        return candidates[0]
+
     def _reconcile(self, record, key):
         workflow_step("reconcile_submission")
-        if not record.get("order_id"):
-            raise OrderUncertain("Fangde did not return an order number. Broker-side request-ID lookup is unavailable; reconcile manually. No request was resent.", submitted=bool(record.get("sent_at")))
-        row = self._detail(record["order_id"])
-        expected = record["request"]
-        if (row.get("counter_id") != expected["counter_id"] or str(row.get("action")) != expected["action"]
-                or decimal(row.get("quantity")) != decimal(expected["quantity"])
-                or row.get("order_type") != expected["order_type"]
-                or (expected["order_type"] == "LO" and decimal(row.get("price")) != decimal(expected["price"]))):
+        identifier = record.get("order_id")
+        candidate = None
+        if not identifier:
+            candidate = self._accepted_limit_candidate(record)
+            if candidate is None:
+                raise OrderUncertain("No unambiguous broker order number; reconcile manually. No request was resent.",
+                                     submitted=bool(record.get("sent_at")))
+            identifier = order_id(candidate)
+        row = self._detail(identifier)
+        if (not self._matches_ticket(row, record["request"])
+                or (candidate and (candidate.get("is_strategy") or row.get("is_strategy")
+                                   or candidate["submitted_at"] != row["submitted_at"]))):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
+        if candidate:
+            record.update(order_id=identifier, phase="accepted", correlation="confirmed_submit_window")
+            self.journal.save(key, record)
+        elif record["intent"].get("kill") and "ioc_cancel_due_at" not in record:
+            # An operator-supplied ID has just passed independent ticket
+            # verification. Persist that instant before staging the observation.
+            record["phase"] = "accepted"
+            self.journal.save(key, record)
         self._observe_order(row, key)
         return row
 
-    def _cancel_one(self, identifier, record, key):
+    def _wait_ioc_deadline(self, record):
+        remaining = self.journal.ioc_remaining(record)
+        if remaining > 0:
+            self.sleeper(remaining)
+
+    def _cancel_one(self, identifier, record, key, *, verified_row=None):
         workflow_step("confirm_cancel", orderId=identifier)
-        row = self._detail(identifier)
+        row = verified_row if verified_row is not None else self._detail(identifier)
+        if verified_row is not None and row["status"] not in TERMINAL and not row.get("cancelable"):
+            self._wait_ioc_deadline(record)
+            row = self._detail(identifier)
         self._observe_order(row, key if record.get("intent") else None)
         if row["status"] in TERMINAL:
             return row
@@ -180,6 +256,7 @@ class WorkflowBase:
                 raise OrderUncertain("Broker has not marked this order cancelable; no cancellation sent.")
             body = {"order_id": identifier, "order_id_str": identifier}
             def sent():
+                self._wait_ioc_deadline(record)
                 record["cancel_sent_at"] = time.time()
                 self.journal.save(key, record)
             try:
@@ -209,7 +286,7 @@ class WorkflowBase:
             workflow_attempt(1)
             if dry_run or no_submit:
                 workflow_step("prepare_ticket")
-                body, pricing = self._prepare(symbol, quantity, side, price)
+                body, pricing, _ = self._prepare(symbol, quantity, side, price)
                 return {"ok": True, "dryRun": dry_run, "submitted": False, "kill": kill,
                         "ticket": {k: v for k, v in body.items() if k != "card_ids"}, "pricing": pricing}
             self._order_action_delay()
@@ -223,13 +300,15 @@ class WorkflowBase:
                     raise ValueError("This command was previously rejected; use a new command ID for a new intent.")
             if not record or record["phase"] == "prepared":
                 workflow_step("prepare_ticket")
-                body, pricing = self._prepare(symbol, quantity, side, price)
+                body, pricing, previous_ids = self._prepare(symbol, quantity, side, price)
                 # Local correlation only; Fangde has no verified request-ID lookup.
                 previous = [int(row["request"]["client_request_id"]) for row in self.journal.records() if row.get("request")]
                 request_id = str(max([time.time_ns() // 1_000_000, *[x + 1 for x in previous]]))
                 body["client_request_id"] = request_id
                 record = {"account": self.journal.account, "command_id": key, "fingerprint": fingerprint,
                           "intent": intent, "request": body, "pricing": pricing, "phase": "prepared"}
+                if previous_ids is not None and price is not None:
+                    record["before_order_ids"] = previous_ids
                 if command_source_context.get() is not None:
                     record["source"] = dict(command_source_context.get())
                 self.journal.save(key, record)
@@ -240,6 +319,9 @@ class WorkflowBase:
                 try:
                     response = self.client.write("submit", body, before_send=sent)
                     record.update(order_id=order_id(response), phase="accepted")
+                    self.journal.save(key, record)
+                except AcceptedWithoutOrderNumber as error:
+                    record.update(phase="accepted_without_id", acknowledged_at=time.time(), ack_detail=str(error))
                     self.journal.save(key, record)
                 except ApiError as error:
                     # A server-side failure can be ambiguous even with an HTTP reply.
@@ -253,7 +335,8 @@ class WorkflowBase:
                         record["phase"] = "rejected"
                     self.journal.save(key, record)
                     raise
-                except (SessionError, ValueError, KeyError, OSError):
+                except (SessionError, ValueError, KeyError, OSError) as error:
+                    record["failure_type"] = type(error).__name__
                     if record["phase"] == "prepared":
                         raise
                     record["phase"] = "ambiguous"
@@ -270,8 +353,7 @@ class WorkflowBase:
                 row = self._reconcile(record, key)
                 if kill and row["status"] not in TERMINAL:
                     workflow_step("fok_cancel")
-                    self.sleeper(float(self.settings.get("api.fokWaitSeconds", 2)))
-                    row = self._cancel_one(record["order_id"], record, key)
+                    row = self._cancel_one(record["order_id"], record, key, verified_row=row)
                 if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
                     record.update(phase="rejected", broker_status=row["status"])
                     self.journal.save(key, record)

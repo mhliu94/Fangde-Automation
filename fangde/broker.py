@@ -52,6 +52,7 @@ def normalize_order(raw, settings):
         "action":side,"order_type":{"PL":"LO","L":"LO","M":"MO"}.get(raw.get("order_type"),"OTHER"),
         "quantity":raw.get("qty"),"price":raw.get("price"),"executed_qty":raw.get("exec_qty"),
         "executed_price":raw.get("exec_price"),"status":status,
+        "is_strategy":strategy,
         "awaiting_trigger":strategy and desc in ("待触发","待觸發"),
         "cancelable":str(raw.get("enable_cancel","0"))=="1",
         "submitted_at":broker_time(raw,"create_time",settings),
@@ -143,8 +144,7 @@ class ApiTrading(WorkflowBase):
     def reconcile_order(self, command_id, identifier):
         """Operator-supplied exact match after inspecting the broker's orders.
 
-        Only reads the broker and updates local state. Runner recovery resumes
-        confirmation (including an unfinished emulated FOK cancellation).
+        A verified working IOC resumes its original remainder cancellation.
         """
         with self._lock():
             record = self.journal.read(command_id)
@@ -156,6 +156,8 @@ class ApiTrading(WorkflowBase):
             row = self._reconcile(candidate, command_id)
             candidate['phase'] = 'accepted'
             self.journal.save(command_id, candidate)
+            if candidate['intent'].get('kill') and row['status'] not in TERMINAL:
+                row = self._cancel_one(identifier, candidate, command_id, verified_row=row)
             return {'ok':True,'orderId':identifier,'status':row['status'],'resubmitted':False}
 
     def _orders(self):
@@ -256,7 +258,8 @@ class ApiTrading(WorkflowBase):
         owned,available=decimal(rows[0].get("qty")),decimal(rows[0].get("avail_sell_qty"))
         pending=Decimal(0)
         dormant=Decimal(0)
-        for order in self._orders():
+        orders = self._orders()
+        for order in orders:
             if order["counter_id"]!=counter or order["action"]!="2": continue
             if order["status"] not in ACTIVE|TERMINAL: raise ValueError("Unknown sell status prevents an availability check.")
             if order["status"] in ACTIVE:
@@ -279,6 +282,8 @@ class ApiTrading(WorkflowBase):
             raise ValueError(f"Sell exceeds available long shares after pending sells: requested={quantity}, "
                              f"available={effective}, broker_available={available}, pending_submitted={pending}.")
 
+        return [order_id(order) for order in orders if order["counter_id"] == counter]
+
     def _prepare(self,symbol,quantity,side,price):
         self._guard_submission()
         quantity=exact_positive(quantity,"quantity")
@@ -294,7 +299,11 @@ class ApiTrading(WorkflowBase):
         if security.get("symbol")!=symbol or security.get("exchange")!="US" or str(security.get("is_delisted","0"))=="1":
             raise ValueError("Security identity is unavailable or delisted.")
         counter="ST/US/"+symbol
-        if side=="Sell": self._guard_sell(counter,quantity)
+        previous_ids = None
+        if side == "Sell":
+            previous_ids = self._guard_sell(counter,quantity)
+        elif price is not None:
+            previous_ids = [order_id(row) for row in self._orders() if row["counter_id"] == counter]
         session=market_session() if price is None else "limit"
         extended=price is not None or session!="regular"
         if price is None and extended and not self.settings.get("api.extendedHoursMarketOrders",True):
@@ -314,7 +323,7 @@ class ApiTrading(WorkflowBase):
             body.update(price=effective,force_only_rth="2")
             pricing.update(submittedPrice=effective,priceSource="command" if price is not None else "kafka_book")
         else: pricing["priceSource"]="broker_market_execution"
-        return body,pricing
+        return body,pricing,previous_ids
 
     def cancel_order(self, identifier, *, dry_run=False):
         with self._lock():
