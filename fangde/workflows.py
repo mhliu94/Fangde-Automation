@@ -299,12 +299,10 @@ class WorkflowBase:
             identifier = order_id(candidate)
         row = self._detail(identifier)
         if (not self._matches_ticket(row, record["request"])
-                or (candidate and candidate["submitted_at"] != row["submitted_at"])):
+                or (candidate and (candidate.get("is_strategy") or row.get("is_strategy")
+                                   or candidate["submitted_at"] != row["submitted_at"]))):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
         if candidate:
-            if record["intent"].get("kill") and row["status"] not in TERMINAL:
-                raise OrderUncertain("Unnumbered IOC is still working; waiting for a verified terminal status.",
-                                     submitted=True)
             record.update(order_id=identifier, phase="accepted", correlation="confirmed_submit_window")
             self.journal.save(key, record)
         elif record["intent"].get("kill") and "ioc_cancel_due_at" not in record:

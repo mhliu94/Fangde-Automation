@@ -54,6 +54,7 @@ def normalize_order(raw, settings):
         "action":side,"order_type":{"PL":"LO","L":"LO","M":"MO"}.get(raw.get("order_type"),"OTHER"),
         "quantity":raw.get("qty"),"price":raw.get("price"),"executed_qty":raw.get("exec_qty"),
         "executed_price":raw.get("exec_price"),"status":status,
+        "is_strategy":strategy,
         "awaiting_trigger":strategy and desc in ("待触发","待觸發"),
         "cancelable":str(raw.get("enable_cancel","0"))=="1",
         "submitted_at":broker_time(raw,"create_time",settings),

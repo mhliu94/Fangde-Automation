@@ -36,9 +36,10 @@ orders before submission and after acknowledgement. It requires exactly one
 new order for that symbol in the bounded send/acknowledgement window, matching
 side, type, quantity and price, then verifies the ticket by an independent
 detail read. It journals the link before publishing the correlated status.
-For an unnumbered IOC, the worker polls until exact detail shows a terminal
-status. It reports cumulative fills on the original command, including partial
-fills on a canceled ticket. An inferred working ticket cannot trigger a cancel.
+For IOC, a verified working ticket follows the original cancellation deadline. The
+worker withdraws the remaining shares by exact ID and reports cumulative fills.
+Terminal tickets finish directly. A strategy ticket cannot identify an ordinary
+limit submission.
 Timeouts, conflicting candidates and unverified IDs retain the reconciliation
 hold. Recovery never resends the submission.
 
