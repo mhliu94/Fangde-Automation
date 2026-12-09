@@ -22,19 +22,18 @@ DESCRIPTION_STATUS={"待触发":"NotReported","待觸發":"NotReported","已撤�
     "已过期":"ExpiredStatus","已過期":"ExpiredStatus"}
 
 def broker_time(raw, field, settings):
-    local=raw.get("local_"+field)
-    zone=raw.get("local_timezone")
-    if local and zone in ("美东","美東","America/New_York"):
-        value,tz=local,ZoneInfo("America/New_York")
-    else:
-        value,tz=raw.get(field),ZoneInfo(settings.get("api.brokerTimezone","Asia/Hong_Kong"))
-    if not isinstance(value,str) or not value:
-        raise ValueError("Order has no broker timestamp.")
-    try:
-        parsed=datetime.fromisoformat(value)
-        if parsed.tzinfo is None: parsed=parsed.replace(tzinfo=tz)
-        return parsed.astimezone(timezone.utc).isoformat()
-    except ValueError: raise ValueError("Invalid broker timestamp.") from None
+    sources = [(field, settings.get("api.brokerTimezone", "Asia/Hong_Kong"))]
+    if raw.get("local_"+field) and raw.get("local_timezone") in ("美东", "美東", "America/New_York"):
+        sources.insert(0, ("local_"+field, "America/New_York"))
+    for name, zone in sources:
+        try:
+            parsed = datetime.fromisoformat(raw.get(name))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ZoneInfo(zone))
+            return parsed.astimezone(timezone.utc).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            LOG.error("Missing or invalid Fangde timestamp order_id=%s field=%s", raw.get("order_no"), name)
+    return None
 
 def normalize_order(raw, settings):
     if not isinstance(raw,dict) or raw.get("exchange")!="US" or raw.get("asset_type") not in (None,"","Stock"):

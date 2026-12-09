@@ -265,21 +265,14 @@ class WorkflowBase:
                 and (request["order_type"] != "LO" or decimal(row["price"]) == decimal(request["price"])))
 
     def _accepted_limit_candidate(self, record):
-        # Only a positive placement acknowledgement starts a correlation window.
+        # The before/after difference identifies new orders independently of
+        # the broker's clock. Never use a timestamp to break a tie.
         if (record.get("phase") != "accepted_without_id" or "before_order_ids" not in record
                 or record["request"]["order_type"] != "LO"):
             return None
-        sent, ack = record["sent_at"], record["acknowledged_at"]
-        if not 0 <= ack - sent <= 5:
-            return None
         existing = set(record["before_order_ids"])
-        candidates = []
-        for row in self._orders():
-            if row["counter_id"] != record["request"]["counter_id"] or order_id(row) in existing:
-                continue
-            created = datetime.fromisoformat(row["submitted_at"]).timestamp()
-            if int(sent) <= created <= ack:
-                candidates.append(row)
+        candidates = [row for row in self._orders()
+                      if row["counter_id"] == record["request"]["counter_id"] and order_id(row) not in existing]
         if len(candidates) != 1 or not self._matches_ticket(candidates[0], record["request"]):
             return None
         identifier = order_id(candidates[0])
@@ -299,17 +292,28 @@ class WorkflowBase:
             identifier = order_id(candidate)
         row = self._detail(identifier)
         if (not self._matches_ticket(row, record["request"])
-                or (candidate and (candidate.get("is_strategy") or row.get("is_strategy")
-                                   or candidate["submitted_at"] != row["submitted_at"]))):
+                or (candidate and (candidate.get("is_strategy") or row.get("is_strategy")))):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
         if candidate:
-            record.update(order_id=identifier, phase="accepted", correlation="confirmed_submit_window")
+            sent, ack = record["sent_at"], record.get("acknowledged_at")
+            listed, detail = candidate.get("submitted_at"), row.get("submitted_at")
+            time_matches = (listed and listed == detail and isinstance(ack, (int, float))
+                            and 0 <= ack - sent <= 5 and int(sent) <= datetime.fromisoformat(listed).timestamp() <= ack)
+            if not time_matches:
+                LOG.error("Fangde order timestamp mismatch on verified order command_id=%s order_id=%s "
+                          "sent_at=%s acknowledged_at=%s listed=%s detail=%s",
+                          key, identifier, sent, ack, listed, detail)
+            record.update(order_id=identifier, phase="accepted",
+                          correlation="confirmed_submit_window" if time_matches else "confirmed_order_terms")
             self.journal.save(key, record)
         elif record["intent"].get("kill") and "ioc_cancel_due_at" not in record:
             # An operator-supplied ID has just passed independent ticket
             # verification. Persist that instant before staging the observation.
             record["phase"] = "accepted"
             self.journal.save(key, record)
+        if not row.get("submitted_at"):
+            listed = candidate.get("submitted_at") if candidate else None
+            row = dict(row, submitted_at=listed or datetime.fromtimestamp(record["sent_at"], timezone.utc).isoformat())
         self._observe_order(row, key)
         return row
 

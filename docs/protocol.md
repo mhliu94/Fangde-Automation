@@ -33,9 +33,11 @@ ticket's reference price behavior comes from `PlaceOrderData`. Fangde can return
 The runner uses an exact broker ticket when supplied. For a limit buy or sell
 with a successful unnumbered acknowledgement, it compares the account's
 orders before submission and after acknowledgement. It requires exactly one
-new order for that symbol in the bounded send/acknowledgement window, matching
-side, type, quantity and price, then verifies the ticket by an independent
-detail read. It journals the link before publishing the correlated status.
+new order for that symbol, matching side, type, quantity and price, then
+verifies the ticket by an independent detail read. Clock skew, inconsistent
+timestamps and missing times produce error logs. They cannot resolve a tie
+between new orders. The worker journals the link before publishing the
+correlated status.
 For IOC, a verified working ticket follows the original cancellation deadline. The
 worker withdraws the remaining shares by exact ID and reports cumulative fills.
 Terminal tickets finish directly. A strategy ticket cannot identify an ordinary
@@ -58,7 +60,9 @@ strategies and unknown statuses do not receive this exception.
 
 Fangde responses include Hong Kong broker time and sometimes a New York-local
 timestamp. The adapter prefers the explicit New York-local fields; otherwise it
-uses `api.brokerTimezone` (Asia/Hong_Kong). UTC output retains the creation time.
+uses `api.brokerTimezone` (Asia/Hong_Kong). When both creation times are
+unusable for a verified submission, the worker uses its recorded dispatch
+time. Later updates keep the first reported creation time.
 
 The market session check uses the primary
 [exchange_calendars project](https://github.com/gerrymanoim/exchange_calendars).

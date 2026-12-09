@@ -84,9 +84,12 @@ def test_operator_verified_ioc_gets_a_new_clock_after_unnumbered_acceptance(monk
         monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         api.sleeper = advance
         original = harness.broker.write
+        awaiting_visibility = {}
         def write(operation, body, *, before_send):
             result = original(operation, body, before_send=before_send)
             if operation == "submit":
+                ticket = result["order_id_str"]
+                awaiting_visibility[ticket] = harness.broker.orders.pop(ticket)
                 raise fixtures.AcceptedWithoutOrderNumber("Accepted without an order number")
             return result
         monkeypatch.setattr(harness.broker, "write", write)
@@ -95,6 +98,7 @@ def test_operator_verified_ioc_gets_a_new_clock_after_unnumbered_acceptance(monk
         assert "ioc_cancel_due_at" not in api.journal.read("test-command")
         assert not harness.writes("withdraw")
         advance(40)
+        harness.broker.orders.update(awaiting_visibility)
         linked = api.reconcile_order("test-command", "9007199254740993123")
         stored = api.journal.read("test-command")
         assert stored["ticket_known_at"] == 1_800_000_040.

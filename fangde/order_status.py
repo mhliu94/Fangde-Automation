@@ -59,7 +59,15 @@ def order_snapshot(row, settings, *, observed_at, command_id=None):
     """Map a broker order without inventing its creation time or an execution."""
     from .api_trading import order_id
 
-    created = timestamp(row.get("submitted_at"))
+    submitted = row.get("submitted_at")
+    if submitted is None:
+        # Follow-up reads can omit both broker clocks. Reuse the first
+        # observation of this ticket, including a journaled submission time.
+        receipt = OrderStatusPublisher(settings)._read(order_id(row))
+        previous = (receipt.get("queued") or [receipt["pending"] or receipt["published"]])[-1]
+        if previous:
+            submitted = previous["created_at"]
+    created = timestamp(submitted)
     parts = str(row.get("counter_id", "")).split("/")
     side = {"1": "BUY", "2": "SELL"}.get(str(row.get("action")))
     if len(parts) != 3 or parts[0] != "ST" or not re.fullmatch(r"\S{1,64}", parts[2]) or side is None:
@@ -280,6 +288,13 @@ class OrderStatusPublisher:
                         if (identifier.startswith("S") and snapshot["order_type"] == "OTHER"
                                 and all(previous[key] == snapshot[key] for key in
                                         ("symbol", "side", "order_type", "quantity"))):
+                            snapshot["created_at"] = previous["created_at"]
+                        elif (snapshot.get("command_id") and snapshot["order_type"] == "LIMIT"
+                              and previous.get("command_id", snapshot["command_id"]) == snapshot["command_id"]
+                              and all(previous[key] == snapshot[key] for key in
+                                      ("symbol", "side", "order_type", "quantity", "limit_price"))):
+                            LOG.error("Fangde creation time changed order_id=%s previous=%s observed=%s",
+                                      identifier, previous["created_at"], snapshot["created_at"])
                             snapshot["created_at"] = previous["created_at"]
                         else:
                             raise ValueError("Order creation time changed for an existing order ID.")

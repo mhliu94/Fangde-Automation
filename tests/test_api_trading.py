@@ -155,7 +155,7 @@ class TradingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'previously rejected'):
             self.trading.limit_order('BIYA','2.28','2','Buy')
 
-    def accept_without_number(self, *, duplicate=False):
+    def accept_without_number(self, *, duplicate=False, clock_offset=0, missing_time=False):
         from zoneinfo import ZoneInfo
         original = self.broker.write
 
@@ -164,7 +164,10 @@ class TradingTests(unittest.TestCase):
             if name != "submit":
                 return ack
             row = self.broker.orders[ack["order_id_str"]]
-            row["local_create_time"] = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
+            created = datetime.fromtimestamp(time.time() + clock_offset, ZoneInfo("America/New_York"))
+            row["local_create_time"] = created.strftime("%Y-%m-%d %H:%M:%S")
+            if missing_time:
+                row.update(local_create_time="invalid", create_time="", updated_time="invalid")
             if duplicate:
                 self.broker.orders["other"] = dict(row, order_no="other")
             raise AcceptedWithoutOrderNumber("Successful submission omitted order_no.")
@@ -178,6 +181,76 @@ class TradingTests(unittest.TestCase):
         self.assertEqual(self.trading.journal.read("test-command")["correlation"], "confirmed_submit_window")
         self.assertTrue(self.trading.limit_order("BIYA", "2.28", "2", "Sell")["deduplicated"])
         self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_early_broker_clock_links_unique_sell_and_reports_later_cancel(self):
+        from fangde.order_status import OrderStatusPublisher
+        self.accept_without_number(clock_offset=-2)
+        with self.assertLogs("fangde", level="ERROR") as logs:
+            result = self.trading.limit_order("BIYA", "2.28", "2", "Sell")
+        ticket = result["orderId"]
+        self.assertTrue(any("timestamp mismatch" in line and ticket in line and "test-command" in line
+                            for line in logs.output))
+        self.assertEqual(self.trading.journal.read("test-command")["correlation"], "confirmed_order_terms")
+        self.trading.cancel_order(ticket)
+        receipt = OrderStatusPublisher(self.settings)._read(ticket)
+        terminal = receipt["queued"][-1]
+        self.assertEqual((terminal["status"], terminal["command_id"]), ("CANCELED", "test-command"))
+        self.assertEqual(terminal["created_at"], receipt["pending"]["created_at"])
+        self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_bad_clocks_recover_unlinked_buy_on_restart_without_resubmitting(self):
+        from fangde.order_status import OrderStatusPublisher
+        self.accept_without_number(missing_time=True)
+        with patch.object(self.trading, "_accepted_limit_candidate", return_value=None), self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Buy")
+        restarted = ApiTrading(self.settings, client=self.broker, price_books=self.books)
+        with self.assertLogs("fangde", level="ERROR"):
+            self.assertEqual(restarted.recover_pending()["recovered"], 1)
+            restarted.poll_order_status()
+        record = restarted.journal.read("test-command")
+        report = OrderStatusPublisher(self.settings)._read(record["order_id"])["pending"]
+        self.assertEqual(report["command_id"], "test-command")
+        self.assertEqual(report["created_at"], datetime.fromtimestamp(record["sent_at"], timezone.utc).isoformat())
+        self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_one_matching_timestamp_cannot_disambiguate_duplicate_ioc_tickets(self):
+        self.accept_without_number(duplicate=True)
+        original = self.trading._orders
+
+        def different_clocks():
+            rows = original()
+            if rows:
+                rows[-1]["submitted_at"] = "2026-01-01T00:00:00+00:00"
+            return rows
+
+        with patch.object(self.trading, "_orders", side_effect=different_clocks), self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)
+        self.assertNotIn("order_id", self.trading.journal.read("test-command"))
+        self.assertFalse(self.writes("withdraw"))
+
+    def test_clock_skew_cannot_override_conflicting_exact_ticket_detail(self):
+        self.accept_without_number(clock_offset=90)
+        original = self.trading._detail
+        with patch.object(self.trading, "_detail", side_effect=lambda t: dict(original(t), price="2.29")), \
+                self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)
+        self.assertNotIn("order_id", self.trading.journal.read("test-command"))
+        self.assertFalse(self.writes("withdraw"))
+
+    def test_detail_clock_differs_from_already_reported_list_time(self):
+        from fangde.order_status import OrderStatusPublisher
+        self.accept_without_number()
+        with patch.object(self.trading, "_accepted_limit_candidate", return_value=None), self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Sell")
+        self.trading.poll_order_status()
+        original = self.trading._detail
+        with patch.object(self.trading, "_detail", side_effect=lambda t: dict(
+                original(t), submitted_at="2026-01-01T00:00:00+00:00")), self.assertLogs("fangde", level="ERROR"):
+            self.trading.recover_pending()
+        receipt = OrderStatusPublisher(self.settings)._read("9007199254740993123")
+        linked = receipt["queued"][-1]
+        self.assertEqual(linked["command_id"], "test-command")
+        self.assertEqual(linked["created_at"], receipt["pending"]["created_at"])
 
     def test_two_new_orders_do_not_release_an_unnumbered_sell(self):
         self.accept_without_number(duplicate=True)
