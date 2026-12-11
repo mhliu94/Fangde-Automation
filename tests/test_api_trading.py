@@ -155,14 +155,18 @@ class TradingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'previously rejected'):
             self.trading.limit_order('BIYA','2.28','2','Buy')
 
-    def accept_without_number(self, *, duplicate=False):
+    def accept_without_number(self, *, duplicate=False, filled=False):
         from zoneinfo import ZoneInfo
         original = self.broker.write
 
         def submit(name, body, *, before_send):
             ack = original(name, body, before_send=before_send)
+            if name != "submit":
+                return ack
             row = self.broker.orders[ack["order_id_str"]]
             row["local_create_time"] = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
+            if filled:
+                row.update(order_status="8", order_status_desc="全部成交", exec_qty=row["qty"], exec_price=row["price"])
             if duplicate:
                 self.broker.orders["other"] = dict(row, order_no="other")
             raise AcceptedWithoutOrderNumber("Successful submission omitted order_no.")
@@ -185,6 +189,31 @@ class TradingTests(unittest.TestCase):
             self.trading.recover_pending()
         self.assertNotIn("order_id", self.trading.journal.read("test-command"))
         self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_filled_unnumbered_ioc_sell_is_linked_without_cancel_or_resubmit(self):
+        self.accept_without_number(filled=True)
+        result = self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)
+        self.assertEqual((result["orderId"], result["status"], result["filledQty"]),
+                         ("9007199254740993123", "FilledStatus", "2"))
+        record = self.trading.journal.read("test-command")
+        self.assertEqual((record["phase"], record["correlation"]), ("finished", "confirmed_submit_window"))
+        self.assertTrue(self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)["deduplicated"])
+        self.assertEqual(len(self.writes("submit")), 1)
+        self.assertEqual(self.writes("withdraw"), [])
+
+    def test_working_unnumbered_ioc_sell_is_only_linked_once_broker_detail_is_terminal(self):
+        self.accept_without_number()
+        self.broker.partial = True
+        with self.assertRaisesRegex(OrderUncertain, "verify the exact broker order before canceling"):
+            self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)
+        self.assertNotIn("order_id", self.trading.journal.read("test-command"))
+        self.assertEqual(self.writes("withdraw"), [])
+        self.broker.orders["9007199254740993123"].update(
+            order_status="8", order_status_desc="全部成交", exec_qty="2", exec_price="2.28")
+        self.assertEqual(self.trading.recover_pending()["recovered"], 1)
+        self.assertEqual(self.trading.journal.read("test-command")["result"]["filledQty"], "2")
+        self.assertEqual(len(self.writes("submit")), 1)
+        self.assertEqual(self.writes("withdraw"), [])
 
     def test_operator_reconciliation_matches_intent_without_resubmitting(self):
         self.broker.fail_submit=True

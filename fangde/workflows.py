@@ -187,10 +187,10 @@ class WorkflowBase:
                 and (request["order_type"] != "LO" or decimal(row["price"]) == decimal(request["price"])))
 
     def _accepted_sell_candidate(self, record):
-        # This read-only fallback is limited to a successful ordinary limit sell.
-        # Transport timeouts and orders requesting automatic cancellation retain the manual hold.
+        # The sell-side availability check supplies the pre-submission order list.
+        # This fallback requires a successful acknowledgment, not a transport timeout.
         if (record.get("phase") != "accepted_without_id" or "before_order_ids" not in record
-                or record["intent"].get("kill") or record["request"]["action"] != "2"
+                or record["request"]["action"] != "2"
                 or record["request"]["order_type"] != "LO"):
             return None
         sent, ack = record["sent_at"], record["acknowledged_at"]
@@ -226,6 +226,11 @@ class WorkflowBase:
                 or (candidate and candidate["submitted_at"] != row["submitted_at"])):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
         if candidate:
+            if record["intent"].get("kill") and row["status"] not in TERMINAL:
+                raise OrderUncertain(
+                    "Unnumbered IOC may still be working; verify the exact broker order before canceling.",
+                    submitted=True,
+                )
             record.update(order_id=identifier, phase="accepted", correlation="confirmed_submit_window")
             self.journal.save(key, record)
         elif record["intent"].get("kill") and "ioc_cancel_due_at" not in record:
@@ -308,7 +313,7 @@ class WorkflowBase:
                 body["client_request_id"] = request_id
                 record = {"account": self.journal.account, "command_id": key, "fingerprint": fingerprint,
                           "intent": intent, "request": body, "pricing": pricing, "phase": "prepared"}
-                if previous_ids is not None and price is not None and not kill:
+                if previous_ids is not None and price is not None:
                     record["before_order_ids"] = previous_ids
                 if command_source_context.get() is not None:
                     record["source"] = dict(command_source_context.get())
