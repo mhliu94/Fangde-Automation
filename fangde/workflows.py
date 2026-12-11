@@ -89,7 +89,10 @@ class OrderJournal:
 
     def _stamp_ioc(self, record, known_at):
         record["ticket_known_at"] = known_at
-        record["ioc_cancel_due_at"] = known_at + self.ioc_wait_seconds
+        # Missing on pre-upgrade intents. An explicit zero is an immediate IOC.
+        delay = record["intent"].get("ioc_cancel_after_ms")
+        seconds = self.ioc_wait_seconds if delay is None else delay / 1000
+        record["ioc_cancel_due_at"] = known_at + seconds
 
     def ioc_remaining(self, record):
         due = record.get("ioc_cancel_due_at")
@@ -368,12 +371,16 @@ class WorkflowBase:
                 return row
         raise OrderUncertain("Cancellation is still unconfirmed; no additional cancel was sent.", submitted=bool(record.get("request")))
 
-    def _order(self, symbol, quantity, side, price=None, *, kill=False, dry_run=False, no_submit=False, recovery=False):
+    def _order(self, symbol, quantity, side, price=None, *, kill=False, ioc_cancel_after_ms=None, dry_run=False, no_submit=False, recovery=False):
         symbol = OrderAutomation.normalize_symbol(symbol)
         side = OrderAutomation.normalize_side(side)
         quantity = OrderAutomation.positive_number(quantity, "quantity")
         price = OrderAutomation.positive_number(price, "price") if price is not None else None
         intent = {"symbol": symbol, "side": side, "quantity": quantity, "price": price, "kill": kill}
+        if ioc_cancel_after_ms is not None:
+            if not kill or type(ioc_cancel_after_ms) is not int or not 0 <= ioc_cancel_after_ms <= 300_000:
+                raise ValueError("IOC cancellation delay must be an integer from 0 to 300000 ms")
+            intent["ioc_cancel_after_ms"] = ioc_cancel_after_ms
         fingerprint = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()
         key = command_context.get() or "cli:" + uuid.uuid4().hex
         with self._lock():
@@ -532,7 +539,8 @@ class WorkflowBase:
             token = command_context.set(record["command_id"])
             try:
                 try:
-                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"], kill=intent["kill"], recovery=True)
+                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"],
+                                kill=intent["kill"], ioc_cancel_after_ms=intent.get("ioc_cancel_after_ms"), recovery=True)
                 except OrderFailed as error:
                     # The exact ticket was reconciled and its terminal failure
                     # saved. It cannot fill later or block startup indefinitely.
@@ -548,8 +556,9 @@ class WorkflowBase:
         return self._order(symbol, quantity, side, dry_run=dry_run, no_submit=no_submit)
 
     @logged_workflow
-    def limit_order(self, symbol, price, quantity, side, *, kill=False, dry_run=False, no_submit=False):
-        return self._order(symbol, quantity, side, price, kill=kill, dry_run=dry_run, no_submit=no_submit)
+    def limit_order(self, symbol, price, quantity, side, *, kill=False, ioc_cancel_after_ms=None, dry_run=False, no_submit=False):
+        return self._order(symbol, quantity, side, price, kill=kill, ioc_cancel_after_ms=ioc_cancel_after_ms,
+                           dry_run=dry_run, no_submit=no_submit)
 
     @logged_workflow
     def cancel_all(self, *, dry_run=False):

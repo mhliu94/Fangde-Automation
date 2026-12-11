@@ -71,12 +71,19 @@ def command_plan(command: dict[str, Any]) -> CommandPlan:
             or str(command.get("time_in_force", "")).strip().upper() in {"IOC", "FOK"}
             or command.get("cancel_unfilled") is True
         )
+        timing = {}
+        if "ioc_cancel_after_ms" in command:
+            delay = command["ioc_cancel_after_ms"]
+            if not kill or type(delay) is not int or not 0 <= delay <= 300_000:
+                raise ValueError("IOC cancellation delay must be an integer from 0 to 300000 ms")
+            timing["ioc_cancel_after_ms"] = delay
         return CommandPlan("limit", "immediate-or-cancel limit order" if kill else "limit order", {
             "symbol": OrderAutomation.normalize_symbol(str(command.get("symbol", ""))),
             "price": _positive(command.get("limit_price"), "limit_price"),
             "quantity": _positive(command.get("qty_shares"), "qty_shares"),
             "side": OrderAutomation.normalize_side(str(command.get("side", ""))),
             "kill": kill,
+            **timing,
         })
     if command_type == "CANCEL_ORDER":
         identifier = command.get("order_id")

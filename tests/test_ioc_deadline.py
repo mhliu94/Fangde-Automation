@@ -7,8 +7,15 @@ from . import test_api_trading as fixtures
 from fangde.workflows import OrderJournal
 
 
+@pytest.mark.parametrize("delay_ms", [None, 0, 4000, 4637, 6000])
 @pytest.mark.parametrize("detail_seconds", [0.35, 1.7])
-def test_submit_and_status_latency_use_the_same_ticket_deadline(monkeypatch, detail_seconds):
+def test_submit_and_status_latency_use_the_same_ticket_deadline(monkeypatch, detail_seconds, delay_ms):
+    from fangde.runner import command_plan
+    command = {"type": "LIMIT_ORDER_IOC", "symbol": "BIYA", "side": "BUY",
+               "qty_shares": 2, "limit_price": "2.28"}
+    if delay_ms is not None:
+        command["ioc_cancel_after_ms"] = delay_ms
+    seconds = 1 if delay_ms is None else delay_ms / 1000
     harness = fixtures.TradingTests()
     harness.setUp()
     api = harness.trading
@@ -39,12 +46,12 @@ def test_submit_and_status_latency_use_the_same_ticket_deadline(monkeypatch, det
         monkeypatch.setattr(api, "_detail", detail)
         monkeypatch.setattr(harness.broker, "write", write)
         api.sleeper = advance
-        api.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
+        api.limit_order(**command_plan(command).arguments)
         stored = api.journal.read("test-command")
         assert stored["ticket_known_at"] == known[0]
-        assert stored["ioc_cancel_due_at"] == known[0] + 1
+        assert stored["ioc_cancel_due_at"] == known[0] + seconds
         assert len(cancel) == 1
-        assert cancel[0] - known[0] == pytest.approx(max(1, detail_seconds), abs=1e-5)
+        assert cancel[0] - known[0] == pytest.approx(max(seconds, detail_seconds), abs=1e-5)
     finally:
         harness.doCleanups()
 
@@ -107,3 +114,10 @@ def test_operator_verified_ioc_gets_a_new_clock_after_unnumbered_acceptance(monk
         assert len(harness.writes("submit")) == len(harness.writes("withdraw")) == 1
     finally:
         harness.doCleanups()
+
+@pytest.mark.parametrize("delay", [True, -1, 0.5, "5000", None, 300001])
+def test_invalid_ioc_duration_is_rejected_before_submission(delay):
+    from fangde.runner import command_plan
+    with pytest.raises(ValueError, match="IOC cancellation delay"):
+        command_plan({"type": "LIMIT_ORDER_IOC", "symbol": "BIYA", "side": "BUY",
+                      "qty_shares": 2, "limit_price": "2.28", "ioc_cancel_after_ms": delay})
