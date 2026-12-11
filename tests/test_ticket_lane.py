@@ -57,3 +57,33 @@ def test_managed_cancel_claim_is_unique_across_instances(tmp_path):
     with ThreadPoolExecutor(max_workers=3) as workers:
         assert sum(workers.map(lambda _:attempt(), range(3)))==1
     lane.close()
+
+
+def test_ticket_timer_waits_off_intake_and_duplicate_handoff_is_coalesced(tmp_path):
+    entered, release, next_ticket = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def settle(key):
+        calls.append(key)
+        if key == "first":
+            entered.set()
+            assert release.wait(5)
+        else:
+            next_ticket.set()
+        lane.finish(key, terminal=True, filled=0)
+
+    lane = TicketLane(tmp_path / "tickets.db", "A", settle)
+    try:
+        lane.register("first", "one", "TEST", "SELL", 2, "2")
+        lane.submit("first")
+        assert entered.wait(2)
+        lane.submit("first")
+        lane.await_capacity()
+        lane.register("second", "two", "TEST", "SELL", 2, "2")
+        lane.submit("second")
+        assert next_ticket.wait(2)
+    finally:
+        release.set()
+        lane.close()
+    assert calls == ["first", "second"]
+    assert lane.pending() == []
