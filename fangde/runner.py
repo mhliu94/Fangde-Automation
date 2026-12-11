@@ -392,7 +392,7 @@ class TradingRunner:
         return self._publish_snapshot(producer, topic, snapshot,
             timeout=float(self.settings.get("kafka.deliveryTimeoutSeconds", 10)))
 
-    def _reject_unsubmitted(self, command, reason):
+    def _reject_unsubmitted(self, command, reason, *, require_broker_refusal=False):
         """Persist terminal feedback before committing a discarded command.
 
         The durable dispatch marker is the authority: absence from a broker list
@@ -412,6 +412,8 @@ class TradingRunner:
                 snapshot = recorded_broker_refusal(record, self.settings)
                 if snapshot is None:
                     return False
+            elif require_broker_refusal:
+                return False
             else:
                 snapshot = rejection_snapshot(command, self.settings, reason=reason,
                                               observed_at=datetime.now(timezone.utc))
@@ -622,10 +624,19 @@ class TradingRunner:
                     if isinstance(error, OrderUncertain):
                         self._hold_account()
                     if isinstance(error, AuthenticationRequired):
-                        # Stop intake on unresolved authentication. The journal
-                        # prevents replay if the failure followed dispatch; age
-                        # checks still apply when this message is redelivered.
                         self._authentication_required(error)
+                        # The order monitor stops with intake. Flush a proven
+                        # placement refusal before shutdown. A login challenge
+                        # alone provides no evidence of a rejected order.
+                        if (command_stage == "execute" and plan.kind in {"market", "limit"}
+                                and self._reject_unsubmitted(command, str(error), require_broker_refusal=True)):
+                            try:
+                                self._publish_orders(producer, [])
+                            except Exception as delivery_error:
+                                LOG.error("Order refusal delivery deferred to the durable outbox: %s",
+                                          type(delivery_error).__name__)
+                            consumer.commit(message=message, asynchronous=False)
+                            committed = True
                     elif not commit_failed:
                         raise
                     else:
