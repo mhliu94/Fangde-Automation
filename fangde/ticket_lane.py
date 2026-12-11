@@ -34,7 +34,7 @@ class AlreadyCancelling(Exception):
 
 
 class TicketLane:
-    def __init__(self, path, account, settle, *, capacity=2, on_failure=None, blocked_error=RuntimeError):
+    def __init__(self, path, account, settle, *, capacity=10, on_failure=None, blocked_error=RuntimeError):
         self.path = Path(path)
         self.account = account
         self.settle = settle

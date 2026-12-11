@@ -72,3 +72,39 @@ def test_restart_finishes_the_exact_handoff_only_once():
         assert len(case.writes("submit"))==len(case.writes("withdraw"))==1
     finally:
         api.stop_ticket_lane();case.doCleanups()
+
+
+def test_timer_does_not_reserve_fangde_write_priority_during_hold():
+    from contextlib import contextmanager
+    case = fixtures.TradingTests()
+    case.setUp()
+    api = case.trading
+    waiting, release, priority = threading.Event(), threading.Event(), threading.Event()
+
+    @contextmanager
+    def prioritize(ticket):
+        priority.set()
+        try:
+            yield
+        finally:
+            priority.clear()
+
+    def hold(seconds):
+        if seconds > 0:
+            waiting.set()
+            assert release.wait(5)
+
+    api.sleeper = hold
+    case.broker.prepare_cancel = lambda ticket: None
+    case.broker.prioritize_cancel = prioritize
+    api.start_ticket_lane()
+    try:
+        receipt = api.limit_order("BIYA", "2.28", "2", "Buy", kill=True, ioc_cancel_after_ms=5000)
+        assert receipt["completion_pending"] and waiting.wait(2)
+        assert not priority.is_set()
+        assert not case.writes("withdraw")
+    finally:
+        release.set()
+        api.stop_ticket_lane()
+        case.doCleanups()
+    assert len(case.writes("withdraw")) == 1

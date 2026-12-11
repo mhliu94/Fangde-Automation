@@ -340,8 +340,10 @@ class WorkflowBase:
             if not row.get("cancelable"):
                 raise OrderUncertain("Broker has not marked this order cancelable; no cancellation sent.")
             body = {"order_id": identifier, "order_id_str": identifier}
+            # Sleep outside both the financial session lock and the priority
+            # queue. A future deadline must not hold up unrelated placements.
+            self._wait_ioc_deadline(record)
             def sent():
-                self._wait_ioc_deadline(record)
                 claim_managed_cancel(self.directory / "ticket-work.sqlite3", self.journal.account, identifier)
                 record["cancel_sent_at"] = time.time()
                 self.journal.save(key, record)
@@ -352,7 +354,9 @@ class WorkflowBase:
                     options["cancel_check"] = cancel_check
                 elif check is not None:
                     options["login_check"] = check()
-                self.client.write("withdraw", body, before_send=sent, **options)
+                prioritize = getattr(self.client, "prioritize_cancel", None) if getattr(self, "ticket_lane", None) else None
+                with prioritize(identifier) if prioritize else nullcontext():
+                    self.client.write("withdraw", body, before_send=sent, **options)
             except AlreadyCancelling:
                 pass
             except (ApiError, SessionError):
@@ -487,16 +491,14 @@ class WorkflowBase:
     def _confirm_order(self, record, key, kill):
         managed = kill and getattr(self, "ticket_lane", None) and record.get("order_id")
         prepare = getattr(self.client, "prepare_cancel", None) if managed else None
-        prioritize = getattr(self.client, "prioritize_cancel", None) if prepare and not record.get("cancel_sent_at") else None
-        with prioritize(record["order_id"]) if prioritize else nullcontext():
-            if prepare and record["phase"] in {"accepted", "managed"} and not record.get("cancel_sent_at"):
-                row, cancel_check = self._read_pair(lambda: self._reconcile(record, key), lambda: prepare(record["order_id"]))
-            else:
-                row, cancel_check = self._reconcile(record, key), None
-            if kill and row["status"] not in TERMINAL:
-                workflow_step("fok_cancel")
-                row = self._cancel_one(record["order_id"], record, key, verified_row=row, cancel_check=cancel_check)
-            return row
+        if prepare and record["phase"] in {"accepted", "managed"} and not record.get("cancel_sent_at"):
+            row, cancel_check = self._read_pair(lambda: self._reconcile(record, key), lambda: prepare(record["order_id"]))
+        else:
+            row, cancel_check = self._reconcile(record, key), None
+        if kill and row["status"] not in TERMINAL:
+            workflow_step("fok_cancel")
+            row = self._cancel_one(record["order_id"], record, key, verified_row=row, cancel_check=cancel_check)
+        return row
 
     def _finish_order(self, record, key, kill):
         workflow_step("confirm_result")
