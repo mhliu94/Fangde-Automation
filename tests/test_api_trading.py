@@ -155,7 +155,7 @@ class TradingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'previously rejected'):
             self.trading.limit_order('BIYA','2.28','2','Buy')
 
-    def accept_without_number(self, *, duplicate=False, clock_offset=0, missing_time=False):
+    def accept_without_number(self, *, duplicate=False, clock_offset=0, missing_time=False, filled=False):
         from zoneinfo import ZoneInfo
         original = self.broker.write
 
@@ -168,6 +168,8 @@ class TradingTests(unittest.TestCase):
             row["local_create_time"] = created.strftime("%Y-%m-%d %H:%M:%S")
             if missing_time:
                 row.update(local_create_time="invalid", create_time="", updated_time="invalid")
+            if filled:
+                row.update(order_status="8", order_status_desc="全部成交", exec_qty=row["qty"], exec_price=row["price"])
             if duplicate:
                 self.broker.orders["other"] = dict(row, order_no="other")
             raise AcceptedWithoutOrderNumber("Successful submission omitted order_no.")
@@ -288,6 +290,17 @@ class TradingTests(unittest.TestCase):
             self.trading.limit_order("BIYA", "2.28", "2", "Buy")
         self.assertNotIn("order_id", self.trading.journal.read("test-command"))
         self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_filled_unnumbered_ioc_sell_is_linked_without_cancel_or_resubmit(self):
+        self.accept_without_number(filled=True)
+        result = self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)
+        self.assertEqual((result["orderId"], result["status"], result["filledQty"]),
+                         ("9007199254740993123", "FilledStatus", "2"))
+        record = self.trading.journal.read("test-command")
+        self.assertEqual((record["phase"], record["correlation"]), ("finished", "confirmed_submit_window"))
+        self.assertTrue(self.trading.limit_order("BIYA", "2.28", "2", "Sell", kill=True)["deduplicated"])
+        self.assertEqual(len(self.writes("submit")), 1)
+        self.assertEqual(self.writes("withdraw"), [])
 
     def test_unnumbered_ioc_sell_recovers_terminal_partial_fill_without_cancel(self):
         self.accept_without_number()
