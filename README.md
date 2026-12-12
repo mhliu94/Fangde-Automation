@@ -151,3 +151,21 @@ their difference in milliseconds. `command_execution`, `broker_request` and
 `elapsed_ms`. A short hash of the command ID links related events. Broker
 timestamps retain their original precision. Pickup comparisons across hosts
 include any difference between their clocks.
+
+## Nextgen status recovery
+
+The Kafka listener handles `REPLAY_ORDER_STATUS` separately from trading commands.
+Supply `account_id`, the original `target_command_id`, an offset-aware `ts` and optionally
+the exact `target_order_id`. The worker returns only an already acknowledged, uniquely
+correlated `order-status` snapshot with its original key, sequence and timestamps.
+It accepts requests up to 60 seconds old with five seconds of clock tolerance into the future.
+Only one lookup runs at once, with at most one start per second. A miss stays unresolved.
+No placement, cancellation or broker API call is made by the replay handler.
+
+An unnumbered acceptance still requires independent broker evidence. After Eastern
+midnight, the worker checks the original submission dates in paginated history and
+requires a unique new ticket with matching terminal detail, timestamp and fills.
+It never withdraws a ticket identified only by this history check. One unknown outcome
+no longer prevents checking later dispatched tickets. For a long passive IOC the worker
+prepares the ticket's short-lived cancel authorization in the last second of the existing
+wait. Both the first verified ticket time and the single cancellation claim remain durable.

@@ -7,6 +7,30 @@ from . import test_api_trading as fixtures
 from fangde.diagnostics import command_context
 
 
+def test_passive_authorization_is_prepared_once_in_final_second(monkeypatch):
+    case = fixtures.TradingTests()
+    case.setUp()
+    api, broker = case.trading, case.broker
+    clock, events = [0.0], []
+    api.sleeper = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    broker.prepare_cancel = lambda ticket: events.append(("prepare", clock[0]))
+    original = broker.write
+
+    def write(name, *args, **kwargs):
+        events.append((name, clock[0]))
+        return original(name, *args, **kwargs)
+
+    broker.write = write
+    monkeypatch.setattr(type(api.journal), "ioc_remaining", lambda *_: max(0, 5 - clock[0]))
+    api.start_ticket_lane()
+    try:
+        api.limit_order("BIYA", "2.28", "2", "Buy", kill=True, ioc_cancel_after_ms=5000)
+    finally:
+        api.stop_ticket_lane()
+        case.doCleanups()
+    assert events == [("submit", 0), ("prepare", 4), ("withdraw", 5)]
+
+
 @pytest.mark.parametrize("side", ["Buy","Sell"])
 def test_second_order_cannot_spend_the_first_unconfirmed_reservation(side):
     case=fixtures.TradingTests();case.setUp()

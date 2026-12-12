@@ -197,28 +197,32 @@ class ApiTrading(WorkflowBase):
             if date.fromisoformat(start)>date.fromisoformat(end): raise ValueError()
         except (ValueError,TypeError): raise ValueError("Use YYYY-MM-DD dates with from <= to.") from None
         with self._lock():
-            rows,seen=[],set()
-            for page in range(1,int(self.settings.get("api.maxOrderPages",100))+1):
-                data=self._read("order_history",{"from_trade_date":start,"to_trade_date":end,
-                    "category":"0","symbol":"","page":str(page),"page_size":"50"})
-                if not isinstance(data,dict) or not isinstance(data.get("list"),list):
-                    raise ValueError("Malformed history page.")
-                info=data.get("page_info",{})
-                try:
-                    total=int(info.get("page_sum",info.get("total_page")))
-                    current=int(info.get("page",info.get("now_page")))
-                except (ValueError,TypeError): raise ValueError("Missing history pagination metadata.") from None
-                if current!=page or total<0 or (not data["list"] and total>page):
-                    raise ValueError("Inconsistent history pagination.")
-                for raw in data["list"]:
-                    if raw.get("exchange")!="US": continue
-                    row=normalize_order(raw,self.settings)
-                    key=order_id(row)
-                    if key in seen: raise ValueError("History pagination repeated an order.")
-                    seen.add(key)
-                    rows.append(row)
-                if page>=total: return {"orders":rows,"from":start,"to":end}
-            raise ValueError("History exceeds maxOrderPages; narrow the date range.")
+            return self._history_pages(start, end)
+
+    def _history_pages(self, start, end):
+        """Read complete pages under the caller’s existing operation lock."""
+        rows,seen=[],set()
+        for page in range(1,int(self.settings.get("api.maxOrderPages",100))+1):
+            data=self._read("order_history",{"from_trade_date":start,"to_trade_date":end,
+                "category":"0","symbol":"","page":str(page),"page_size":"50"})
+            if not isinstance(data,dict) or not isinstance(data.get("list"),list):
+                raise ValueError("Malformed history page.")
+            info=data.get("page_info",{})
+            try:
+                total=int(info.get("page_sum",info.get("total_page")))
+                current=int(info.get("page",info.get("now_page")))
+            except (ValueError,TypeError): raise ValueError("Missing history pagination metadata.") from None
+            if current!=page or total<0 or (not data["list"] and total>page):
+                raise ValueError("Inconsistent history pagination.")
+            for raw in data["list"]:
+                if raw.get("exchange")!="US": continue
+                row=normalize_order(raw,self.settings)
+                key=order_id(row)
+                if key in seen: raise ValueError("History pagination repeated an order.")
+                seen.add(key)
+                rows.append(row)
+            if page>=total: return {"orders":rows,"from":start,"to":end}
+        raise ValueError("History exceeds maxOrderPages; narrow the date range.")
 
     def today_orders(self):
         with self._lock(): return {"orders":self._orders()}

@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import time
 import uuid
+from zoneinfo import ZoneInfo
 
 from .api import AcceptedWithoutOrderNumber, ApiError, SessionError, TransportError, AuthenticationRequired, TradingApiClient, save_session
 from .diagnostics import command_context, command_source_context, logged_workflow, workflow_attempt, workflow_retry, workflow_step
@@ -274,14 +275,28 @@ class WorkflowBase:
                 or record["request"]["order_type"] != "LO"):
             return None
         existing = set(record["before_order_ids"])
-        candidates = [row for row in self._orders()
+        eastern = ZoneInfo("America/New_York")
+        sent = record["sent_at"]
+        day = datetime.fromtimestamp(sent, eastern).date()
+        rolled = day < datetime.fromtimestamp(time.time(), eastern).date()
+        if rolled:
+            # Today's list may now contain an unrelated, otherwise identical
+            # order. Consult the acceptance dates, never today's list alone.
+            ack = record.get("acknowledged_at")
+            if not isinstance(ack, (int, float)) or not 0 <= ack - sent <= 5:
+                return None
+            end = datetime.fromtimestamp(ack, eastern).date()
+            orders = self._history_pages(day.isoformat(), end.isoformat())["orders"]
+        else:
+            orders = self._orders()
+        candidates = [row for row in orders
                       if row["counter_id"] == record["request"]["counter_id"] and order_id(row) not in existing]
         if len(candidates) != 1 or not self._matches_ticket(candidates[0], record["request"]):
             return None
         identifier = order_id(candidates[0])
         if any(r.get("intent") and r.get("order_id") == identifier for r in self.journal.records()):
             return None
-        return candidates[0]
+        return dict(candidates[0], history_candidate=rolled)
 
     def _reconcile(self, record, key):
         workflow_step("reconcile_submission")
@@ -302,12 +317,21 @@ class WorkflowBase:
             listed, detail = candidate.get("submitted_at"), row.get("submitted_at")
             time_matches = (listed and listed == detail and isinstance(ack, (int, float))
                             and 0 <= ack - sent <= 5 and int(sent) <= datetime.fromisoformat(listed).timestamp() <= ack)
+            if candidate.get("history_candidate"):
+                # A historical match is strictly read-only. Require agreeing
+                # final details and a creation time in the submission window.
+                # Allow the one-second broker clock skew seen in live reports.
+                if not (listed and listed == detail and int(sent)-1 <= datetime.fromisoformat(listed).timestamp() <= ack+1
+                        and row["status"] in TERMINAL and row["status"] == candidate["status"]
+                        and decimal(row["executed_qty"]) == decimal(candidate["executed_qty"])):
+                    raise OrderUncertain("Prior-day receipt has no unique verified terminal ticket.", submitted=True)
             if not time_matches:
                 LOG.error("Fangde order timestamp mismatch on verified order command_id=%s order_id=%s "
                           "sent_at=%s acknowledged_at=%s listed=%s detail=%s",
                           key, identifier, sent, ack, listed, detail)
             record.update(order_id=identifier, phase="accepted",
-                          correlation="confirmed_submit_window" if time_matches else "confirmed_order_terms")
+                          correlation="confirmed_history" if candidate.get("history_candidate") else
+                          "confirmed_submit_window" if time_matches else "confirmed_order_terms")
             self.journal.save(key, record)
         elif record["intent"].get("kill") and "ioc_cancel_due_at" not in record:
             # An operator-supplied ID has just passed independent ticket
@@ -325,7 +349,7 @@ class WorkflowBase:
         if remaining > 0:
             self.sleeper(remaining)
 
-    def _cancel_one(self, identifier, record, key, *, verified_row=None, cancel_check=None):
+    def _cancel_one(self, identifier, record, key, *, verified_row=None, cancel_check=None, prepare_late=None):
         workflow_step("confirm_cancel", orderId=identifier)
         row = verified_row if verified_row is not None else self._detail(identifier)
         if verified_row is not None and row["status"] not in TERMINAL and not row.get("cancelable"):
@@ -342,6 +366,13 @@ class WorkflowBase:
             body = {"order_id": identifier, "order_id_str": identifier}
             # Sleep outside both the financial session lock and the priority
             # queue. A future deadline must not hold up unrelated placements.
+            if prepare_late is not None:
+                # Authorization lasts two seconds. With a passive hold, use
+                # the last second of the existing wait to prepare this ticket.
+                remaining = self.journal.ioc_remaining(record)
+                if remaining > 1:
+                    self.sleeper(remaining - 1)
+                cancel_check = prepare_late(identifier)
             self._wait_ioc_deadline(record)
             def sent():
                 claim_managed_cancel(self.directory / "ticket-work.sqlite3", self.journal.account, identifier)
@@ -396,6 +427,8 @@ class WorkflowBase:
                         "ticket": {k: v for k, v in body.items() if k != "card_ids"}, "pricing": pricing}
             self._order_action_delay()
             record = self.journal.read(key)
+            if recovery and (not record or not record.get("sent_at") or record.get("phase") == "prepared"):
+                raise OrderUncertain("Recovery lost the dispatched journal record. No request was sent.", submitted=True)
             if record:
                 if record.get("fingerprint") != fingerprint:
                     raise ValueError("Command ID was already used for a different order.")
@@ -442,7 +475,12 @@ class WorkflowBase:
                 workflow_step("submit", pricing=pricing)
                 try:
                     options = {"login_check": login_check} if login_check is not None else {}
-                    submit_ioc = getattr(self.client, "submit_ioc", None) if lane and kill and price is not None else None
+                    # The login prefetch started by submit_ioc would already
+                    # have expired before a long passive cancellation.
+                    early_check = (ioc_cancel_after_ms if ioc_cancel_after_ms is not None
+                                   else 1000 * self.journal.ioc_wait_seconds) <= 1000
+                    submit_ioc = (getattr(self.client, "submit_ioc", None)
+                                  if lane and kill and price is not None and early_check else None)
                     response = (submit_ioc(body, before_send=sent, **options) if submit_ioc else
                                 self.client.write("submit", body, before_send=sent, **options))
                     record.update(order_id=order_id(response), phase="accepted")
@@ -491,13 +529,16 @@ class WorkflowBase:
     def _confirm_order(self, record, key, kill):
         managed = kill and getattr(self, "ticket_lane", None) and record.get("order_id")
         prepare = getattr(self.client, "prepare_cancel", None) if managed else None
-        if prepare and record["phase"] in {"accepted", "managed"} and not record.get("cancel_sent_at"):
+        eligible = prepare and record["phase"] in {"accepted", "managed"} and not record.get("cancel_sent_at")
+        later = prepare if eligible and self.journal.ioc_remaining(record) > 1 else None
+        if eligible and not later:
             row, cancel_check = self._read_pair(lambda: self._reconcile(record, key), lambda: prepare(record["order_id"]))
         else:
             row, cancel_check = self._reconcile(record, key), None
         if kill and row["status"] not in TERMINAL:
             workflow_step("fok_cancel")
-            row = self._cancel_one(record["order_id"], record, key, verified_row=row, cancel_check=cancel_check)
+            row = self._cancel_one(record["order_id"], record, key, verified_row=row,
+                                   cancel_check=cancel_check, prepare_late=later)
         return row
 
     def _finish_order(self, record, key, kill):
@@ -531,6 +572,7 @@ class WorkflowBase:
         with self._lock():
             records = list(self.journal.records())
         recovered = 0
+        deferred = None
         for record in records:
             if not record.get("sent_at") or record.get("phase") in {"finished", "rejected"}:
                 continue
@@ -548,8 +590,15 @@ class WorkflowBase:
                     # saved. It cannot fill later or block startup indefinitely.
                     LOG.warning("api_recovery_terminal_failure command_id=%s status=%s", record["command_id"], error.status)
                 recovered += 1
+            except OrderUncertain as error:
+                # A single ambiguous acceptance must not strand unrelated
+                # tickets behind it. Keep the account hold after this pass.
+                if deferred is None:
+                    deferred = error
             finally:
                 command_context.reset(token)
+        if deferred is not None:
+            raise deferred
         LOG.info("api_recovery_finished recovered_commands=%d", recovered)
         return {"ok": True, "recovered": recovered}
 

@@ -63,6 +63,10 @@ class Broker:
             row=raw_order(symbol=body['counter_id'].split('/')[-1],
                 bs_flag='B' if body['action']=='1' else 'S', qty=body['quantity'],
                 order_type='PL' if body['order_type']=='LO' else 'M',price=body.get('price','2.3'))
+            # A second real placement has a different ticket. Reusing the first
+            # one would turn this into an order-identity conflict test.
+            while row["order_no"] in self.orders:
+                row["order_no"] = str(int(row["order_no"]) + 1)
             if self.partial: row.update(order_status='7',order_status_desc='部分成交',exec_qty='1',exec_price='2.28')
             self.orders[row['order_no']]=row
             if self.fail_submit: raise TransportError('simulated timeout after acceptance')
@@ -499,6 +503,34 @@ class TradingTests(unittest.TestCase):
         first=normalize_order(raw_order(),self.settings)['submitted_at']
         second=normalize_order(raw_order(local_create_time=''),self.settings)['submitted_at']
         self.assertEqual(first,second);self.assertEqual(first,'2026-10-27T00:11:00+00:00')
+
+    def test_overnight_unnumbered_fill_uses_history_and_detail_without_touching_todays_lookalike(self):
+        self.accept_without_number(filled=True, clock_offset=-1)
+        with patch.object(self.trading, "_accepted_limit_candidate", return_value=None), self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
+        original = next(iter(self.broker.orders.values()))
+        self.broker.history = [{"list":[original], "page_info":{"page":1, "page_sum":1}}]
+        self.broker.orders["today"] = raw_order(order_no="today")
+        with patch("fangde.workflows.time.time", return_value=time.time()+86400):
+            self.assertEqual(self.trading.recover_pending()["recovered"], 1)
+        record = self.trading.journal.read("test-command")
+        self.assertEqual(record["order_id"], original["order_no"])
+        self.assertEqual(record["correlation"], "confirmed_history")
+        self.assertEqual(record["result"]["filledQty"], "2")
+        self.assertFalse(self.writes("withdraw"))
+        self.assertEqual(len(self.writes("submit")), 1)
+
+    def test_overnight_candidate_requires_compatible_terminal_detail(self):
+        self.accept_without_number()
+        with patch.object(self.trading, "_accepted_limit_candidate", return_value=None), self.assertRaises(OrderUncertain):
+            self.trading.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
+        row = next(iter(self.broker.orders.values()))
+        self.broker.history = [{"list":[row], "page_info":{"page":1, "page_sum":1}}]
+        with patch("fangde.workflows.time.time", return_value=time.time()+86400), self.assertRaises(OrderUncertain):
+            self.trading.recover_pending()
+        self.assertNotIn("order_id", self.trading.journal.read("test-command"))
+        self.assertFalse(self.writes("withdraw"))
+        self.assertEqual(len(self.writes("submit")), 1)
 
     def test_history_reads_all_pages_and_rejects_duplicates(self):
         self.broker.history=[{'list':[raw_order(order_no=str(n))], 'page_info':{'page':str(n),'page_sum':'2'}} for n in (1,2)]

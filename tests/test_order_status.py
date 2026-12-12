@@ -38,6 +38,41 @@ class OrderStatusTests(unittest.TestCase):
     def publish(self, snapshot=None):
         return self.publisher.publish([snapshot or self.snapshot], self.deliver)
 
+    def test_replay_uses_acknowledged_snapshot_without_new_sequence_or_execution(self):
+        self.publish(dict(self.snapshot, command_id="c1"))
+        self.publish(dict(self.snapshot, status="CANCELED", filled_quantity=1, average_fill_price=2))
+        identifier = self.snapshot["order_id"]
+        saved = self.publisher.path(identifier).read_bytes()
+        runner = TradingRunner(self.settings)
+        runner.api_executor = Mock()
+        runner.api_executor.journal.read.return_value = {"intent": {"side": "Buy"}, "order_id": identifier}
+        producer = FakeProducer()
+        replay = runner._status_replay(producer, "TEST")
+        self.assertTrue(replay.accept({"type": "REPLAY_ORDER_STATUS", "account_id": "TEST",
+            "ts": datetime.now(timezone.utc).isoformat(), "target_command_id": "c1"}))
+        replay.close()
+        self.assertEqual(producer.value, self.sent[-1])
+        self.assertEqual(producer.value["sequence"], 1)
+        self.assertEqual(producer.value["command_id"], "c1")
+        self.assertEqual(self.publisher.path(identifier).read_bytes(), saved)
+        self.assertIsNone(self.publisher.replay_snapshot(runner.api_executor.journal, "c1", "other"))
+        self.assertIsNone(self.publisher.replay_snapshot(runner.api_executor.journal, "wrong", identifier))
+        runner.api_executor.limit_order.assert_not_called()
+        runner.api_executor.cancel_order.assert_not_called()
+
+    def test_replay_cannot_bypass_pending_outbox_or_replace_identity(self):
+        self.publish(dict(self.snapshot, command_id="c1"))
+        identifier = self.snapshot["order_id"]
+        with self.assertRaises(RuntimeError):
+            self.publish(dict(self.snapshot, command_id="unrelated", status="CANCELED"))
+        with self.assertRaises(RuntimeError):
+            self.publisher.publish([dict(self.snapshot, command_id="c1", status="CANCELED")],
+                                   Mock(side_effect=RuntimeError("offline")))
+        self.assertIsNone(self.publisher.replay_snapshot(None, "c1", identifier))
+        self.publisher.publish([], self.deliver)
+        self.assertEqual(self.publisher.replay_snapshot(None, "c1", identifier), self.sent[-1])
+        self.assertEqual(self.sent[-1]["command_id"], "c1")
+
     def test_mapping_preserves_exact_id_and_broker_creation_time(self):
         result = self.snapshot
         self.assertEqual(result["order_id"], "9007199254740993123")

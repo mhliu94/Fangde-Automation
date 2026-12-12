@@ -465,6 +465,21 @@ class TradingRunner:
         self.running = False
         LOG.error("Runner stopped intake: authentication_required. %s", error)
 
+    def _status_replay(self, producer, account_id):
+        from .order_status import OrderStatusPublisher
+        from .status_replay import StatusReplay
+
+        def lookup(command_id, ticket):
+            journal = getattr(self.api_executor, "journal", None)
+            return OrderStatusPublisher(self.settings).replay_snapshot(journal, command_id, ticket)
+
+        def send(snapshot):
+            topic = str(self.settings.get("kafka.orderStatusTopic", "order-status")).strip()
+            key = json.dumps([account_id, snapshot["order_id"]], separators=(",", ":"))
+            self._publish_snapshot(producer, topic, snapshot, key=key, description="status replay", timeout=3)
+
+        return StatusReplay(account_id, lookup, send)
+
     def _run_kafka(self) -> None:
         from .api_trading import OrderUncertain
         from .api import AuthenticationRequired
@@ -500,6 +515,7 @@ class TradingRunner:
             "enable.idempotence": True,
             "linger.ms": int(self.settings.get("kafka.producerLingerMilliseconds", 5)),
         })
+        replay = self._status_replay(producer, account_id)
         if self.stop_path.exists():
             self.stop_path.unlink()
         self._write_pid()
@@ -556,6 +572,10 @@ class TradingRunner:
                 source = {"topic": command_topic, "partition": message.partition(), "offset": message.offset()}
                 try:
                     command = json.loads(message.value().decode("utf-8"))
+                    if replay.accept(command):
+                        log_command = False
+                        consumer.commit(message=message, asynchronous=False)
+                        continue
                     if not isinstance(command, dict):
                         raise ValueError("Kafka command must be a JSON object.")
                     command_id = str(command.get("command_id") or "<missing>")
@@ -667,6 +687,7 @@ class TradingRunner:
             if self.order_monitor is not None:
                 self.order_monitor.close()
                 self.order_monitor = None
+            replay.close()
             consumer.close()
             producer.flush(5)
             try:
